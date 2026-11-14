@@ -1,0 +1,600 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Store {
+  id                  String   @id @default(uuid()) @db.Uuid
+  name                String
+  status              String   @default("active")
+  deletionRequestedAt DateTime? @map("deletion_requested_at")
+  deletionScheduledAt DateTime? @map("deletion_scheduled_at")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  users                User[]
+  devices              Device[]
+  otpCodes             OtpCode[]
+  subscription         Subscription?
+  subscriptionPayments SubscriptionPayment[]
+  categories           Category[]
+  variantGroups        VariantGroup[]
+  variantOptions       VariantOption[]
+  products             Product[]
+  productVariantGroups ProductVariantGroup[]
+  stockMovements       StockMovement[]
+  shifts               Shift[]
+  cashMovements        CashMovement[]
+  reservations         Reservation[]
+  orders               Order[]
+  orderItems           OrderItem[]
+  orderItemOptions     OrderItemOption[]
+  orderPayments        OrderPayment[]
+  cancelRequests       CancelRequest[]
+  storeSettings        StoreSettings?
+  receiptSettings      ReceiptSettings?
+  printLogs            PrintLog[]
+  auditLogs            AuditLog[]
+  syncChanges          SyncChange[]
+
+  @@map("stores")
+}
+
+model User {
+  id                 String    @id @default(uuid()) @db.Uuid
+  storeId            String    @map("store_id") @db.Uuid
+  name               String
+  email              String    @unique
+  passwordHash       String?   @map("password_hash")
+  pinHash            String?   @map("pin_hash")
+  pinOfflineVerifier String?   @map("pin_offline_verifier")
+  googleSub          String?   @unique @map("google_sub")
+  avatarUrl          String?   @map("avatar_url")
+  role               String
+  status             String    @default("active")
+  emailVerifiedAt    DateTime? @map("email_verified_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  store                  Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  devices                Device[]
+  otpCodes               OtpCode[]
+  stockMovements         StockMovement[]
+  shifts                 Shift[]
+  cashMovements          CashMovement[]
+  orders                 Order[]         @relation("OrderCashier")
+  voidedOrderItems       OrderItem[]     @relation("OrderItemVoidedBy")
+  orderPayments          OrderPayment[]
+  requestedCancels       CancelRequest[] @relation("CancelRequestedBy")
+  approvedCancels        CancelRequest[] @relation("CancelApprovedBy")
+  printLogs              PrintLog[]
+  auditLogs              AuditLog[]
+
+  @@index([storeId])
+  @@map("users")
+}
+
+model Device {
+  id                String    @id @default(uuid()) @db.Uuid
+  storeId           String    @map("store_id") @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  deviceName        String    @map("device_name")
+  deviceCode        String    @map("device_code")
+  deviceFingerprint String    @map("device_fingerprint")
+  refreshTokenHash  String?   @map("refresh_token_hash")
+  fcmToken          String?   @map("fcm_token")
+  lastSeenAt        DateTime  @default(now()) @map("last_seen_at")
+  revokedAt         DateTime? @map("revoked_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  store     Store      @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shifts    Shift[]
+  orders    Order[]
+  printLogs PrintLog[]
+  auditLogs AuditLog[]
+
+  @@unique([storeId, deviceFingerprint])
+  @@unique([storeId, deviceCode])
+  @@index([storeId, userId])
+  @@map("devices")
+}
+
+model OtpCode {
+  id         String    @id @default(uuid()) @db.Uuid
+  storeId    String?   @map("store_id") @db.Uuid
+  userId     String?   @map("user_id") @db.Uuid
+  email      String
+  purpose    String
+  codeHash   String    @map("code_hash")
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  store Store? @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  user  User?  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([email, purpose, createdAt])
+  @@map("otp_codes")
+}
+
+model TrialClaim {
+  id                    String   @id @default(uuid()) @db.Uuid
+  emailHash             String?  @unique @map("email_hash")
+  deviceFingerprintHash String?  @unique @map("device_fingerprint_hash")
+  claimedAt             DateTime @default(now()) @map("claimed_at")
+
+  @@map("trial_claims")
+}
+
+model Subscription {
+  id                String   @id @default(uuid()) @db.Uuid
+  storeId           String   @unique @map("store_id") @db.Uuid
+  plan              String
+  trialStartedAt    DateTime @map("trial_started_at")
+  expiresAt         DateTime @map("expires_at")
+  graceDays         Int      @default(2) @map("grace_days")
+  lastReminderStage String   @default("none") @map("last_reminder_stage")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@map("subscriptions")
+}
+
+model SubscriptionPayment {
+  id            String    @id @default(uuid()) @db.Uuid
+  storeId       String?   @map("store_id") @db.Uuid
+  invoiceNumber String    @unique @map("invoice_number")
+  plan          String
+  amount        Int
+  status        String    @default("pending")
+  referenceNo   String?   @map("reference_no")
+  qrisString    String?   @map("qris_string")
+  qrisUrl       String?   @map("qris_url")
+  dokuRaw       Json?     @map("doku_raw")
+  expiresAt     DateTime  @map("expires_at")
+  paidAt        DateTime? @map("paid_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  store Store? @relation(fields: [storeId], references: [id], onDelete: SetNull)
+
+  @@index([storeId, createdAt])
+  @@map("subscription_payments")
+}
+
+model Category {
+  id        String   @id @default(uuid()) @db.Uuid
+  storeId   String   @map("store_id") @db.Uuid
+  name      String
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  store    Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@index([storeId, sortOrder])
+  @@map("categories")
+}
+
+model VariantGroup {
+  id            String   @id @default(uuid()) @db.Uuid
+  storeId       String   @map("store_id") @db.Uuid
+  name          String
+  isRequired    Boolean  @default(false) @map("is_required")
+  selectionType String   @default("single") @map("selection_type")
+  sortOrder     Int      @default(0) @map("sort_order")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  store         Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  options       VariantOption[]
+  productGroups ProductVariantGroup[]
+
+  @@index([storeId])
+  @@map("variant_groups")
+}
+
+model VariantOption {
+  id             String   @id @default(uuid()) @db.Uuid
+  storeId        String   @map("store_id") @db.Uuid
+  groupId        String   @map("group_id") @db.Uuid
+  name           String
+  extraPrice     Int      @default(0) @map("extra_price")
+  extraCostPrice Int      @default(0) @map("extra_cost_price")
+  isAvailable    Boolean  @default(true) @map("is_available")
+  sortOrder      Int      @default(0) @map("sort_order")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  store Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  group VariantGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([storeId, groupId])
+  @@map("variant_options")
+}
+
+model Product {
+  id              String    @id @default(uuid()) @db.Uuid
+  storeId         String    @map("store_id") @db.Uuid
+  categoryId      String?   @map("category_id") @db.Uuid
+  name            String
+  sellPrice       Int       @map("sell_price")
+  costPrice       Int?      @map("cost_price")
+  isOpenPrice     Boolean   @default(false) @map("is_open_price")
+  sku             String?
+  unit            String    @default("pcs")
+  allowDecimalQty Boolean   @default(false) @map("allow_decimal_qty")
+  trackStock      Boolean   @default(false) @map("track_stock")
+  stockQty        Decimal   @default(0) @map("stock_qty") @db.Decimal(12, 3)
+  status          String    @default("available")
+  imageUrl        String?   @map("image_url")
+  description     String?
+  deletedAt       DateTime? @map("deleted_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  store          Store                 @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  category       Category?             @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  variantGroups  ProductVariantGroup[]
+  stockMovements StockMovement[]
+  orderItems     OrderItem[]
+
+  @@index([storeId, deletedAt])
+  @@index([storeId, sku])
+  @@map("products")
+}
+
+model ProductVariantGroup {
+  id             String @id @default(uuid()) @db.Uuid
+  storeId        String @map("store_id") @db.Uuid
+  productId      String @map("product_id") @db.Uuid
+  variantGroupId String @map("variant_group_id") @db.Uuid
+  sortOrder      Int    @default(0) @map("sort_order")
+
+  store        Store        @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product      Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantGroup VariantGroup @relation(fields: [variantGroupId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, variantGroupId])
+  @@index([storeId])
+  @@map("product_variant_groups")
+}
+
+model StockMovement {
+  id           String   @id @default(uuid()) @db.Uuid
+  storeId      String   @map("store_id") @db.Uuid
+  productId    String   @map("product_id") @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  orderId      String?  @map("order_id") @db.Uuid
+  type         String
+  deltaQty     Decimal  @map("delta_qty") @db.Decimal(12, 3)
+  balanceAfter Decimal  @map("balance_after") @db.Decimal(12, 3)
+  reason       String?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  store   Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id])
+
+  @@index([storeId, productId, createdAt])
+  @@map("stock_movements")
+}
+
+model Shift {
+  id             String    @id @default(uuid()) @db.Uuid
+  storeId        String    @map("store_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  deviceId       String    @map("device_id") @db.Uuid
+  openingCash    Int       @map("opening_cash")
+  openedAt       DateTime  @default(now()) @map("opened_at")
+  closedAt       DateTime? @map("closed_at")
+  countedCash    Int?      @map("counted_cash")
+  expectedCash   Int?      @map("expected_cash")
+  cashDifference Int?      @map("cash_difference")
+  status         String    @default("open")
+  notes          String?
+
+  store         Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  user          User           @relation(fields: [userId], references: [id])
+  device        Device         @relation(fields: [deviceId], references: [id])
+  cashMovements CashMovement[]
+  orders        Order[]
+  orderPayments OrderPayment[]
+  printLogs     PrintLog[]
+
+  @@index([storeId, status])
+  @@map("shifts")
+}
+
+model CashMovement {
+  id        String   @id @default(uuid()) @db.Uuid
+  storeId   String   @map("store_id") @db.Uuid
+  shiftId   String?  @map("shift_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  orderId   String?  @map("order_id") @db.Uuid
+  type      String
+  amount    Int
+  reason    String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  store Store  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  shift Shift? @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  user  User   @relation(fields: [userId], references: [id])
+
+  @@index([storeId, shiftId])
+  @@map("cash_movements")
+}
+
+model Reservation {
+  id              String   @id @default(uuid()) @db.Uuid
+  storeId         String   @map("store_id") @db.Uuid
+  customerName    String   @map("customer_name")
+  phone           String
+  reservedAt      DateTime @map("reserved_at")
+  partySize       Int      @map("party_size")
+  tableNumber     String?  @map("table_number")
+  notes           String?
+  dpAmount        Int      @default(0) @map("dp_amount")
+  dpPaymentMethod String?  @map("dp_payment_method")
+  dpShiftId       String?  @map("dp_shift_id") @db.Uuid
+  status          String   @default("pending")
+  orderId         String?  @map("order_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([storeId, reservedAt])
+  @@map("reservations")
+}
+
+model Order {
+  id               String    @id @default(uuid()) @db.Uuid
+  storeId          String    @map("store_id") @db.Uuid
+  shiftId          String?   @map("shift_id") @db.Uuid
+  cashierId        String    @map("cashier_id") @db.Uuid
+  deviceId         String?   @map("device_id") @db.Uuid
+  reservationId    String?   @map("reservation_id") @db.Uuid
+  receiptNumber    String    @map("receipt_number")
+  status           String    @default("open")
+  orderType        String?   @map("order_type")
+  tableNumber      String?   @map("table_number")
+  customerName     String?   @map("customer_name")
+  notes            String?
+  isSavedOpenBill  Boolean   @default(false) @map("is_saved_open_bill")
+  kitchenPrintedAt DateTime? @map("kitchen_printed_at")
+  subtotal         Int       @default(0)
+  discountType     String?   @map("discount_type")
+  discountValue    Int       @default(0) @map("discount_value")
+  discountAmount   Int       @default(0) @map("discount_amount")
+  dpDeduction      Int       @default(0) @map("dp_deduction")
+  serviceAmount    Int       @default(0) @map("service_amount")
+  taxAmount        Int       @default(0) @map("tax_amount")
+  taxInclusive     Boolean   @default(false) @map("tax_inclusive")
+  roundingAmount   Int       @default(0) @map("rounding_amount")
+  totalAmount      Int       @default(0) @map("total_amount")
+  paidAmount       Int       @default(0) @map("paid_amount")
+  totalCostAmount  Int       @default(0) @map("total_cost_amount")
+  completedAt      DateTime? @map("completed_at")
+  cancelledAt      DateTime? @map("cancelled_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  store          Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  shift          Shift?          @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  cashier        User            @relation("OrderCashier", fields: [cashierId], references: [id])
+  device         Device?         @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  items          OrderItem[]
+  payments       OrderPayment[]
+  cancelRequests CancelRequest[]
+  printLogs      PrintLog[]
+
+  @@unique([storeId, receiptNumber])
+  @@index([storeId, status, createdAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id             String    @id @default(uuid()) @db.Uuid
+  storeId        String    @map("store_id") @db.Uuid
+  orderId        String    @map("order_id") @db.Uuid
+  productId      String?   @map("product_id") @db.Uuid
+  productName    String    @map("product_name")
+  unit           String    @default("pcs")
+  qty            Decimal   @db.Decimal(12, 3)
+  unitPrice      Int       @map("unit_price")
+  unitCostPrice  Int       @default(0) @map("unit_cost_price")
+  discountType   String?   @map("discount_type")
+  discountValue  Int       @default(0) @map("discount_value")
+  discountAmount Int       @default(0) @map("discount_amount")
+  lineTotal      Int       @map("line_total")
+  lineCostTotal  Int       @default(0) @map("line_cost_total")
+  notes          String?
+  isVoided       Boolean   @default(false) @map("is_voided")
+  voidReason     String?   @map("void_reason")
+  voidedById     String?   @map("voided_by_id") @db.Uuid
+  voidedAt       DateTime? @map("voided_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  store    Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  order    Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product  Product?          @relation(fields: [productId], references: [id], onDelete: SetNull)
+  voidedBy User?             @relation("OrderItemVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  options  OrderItemOption[]
+
+  @@index([storeId, orderId])
+  @@map("order_items")
+}
+
+model OrderItemOption {
+  id                String @id @default(uuid()) @db.Uuid
+  storeId           String @map("store_id") @db.Uuid
+  orderItemId       String @map("order_item_id") @db.Uuid
+  variantGroupName  String @map("variant_group_name")
+  variantOptionName String @map("variant_option_name")
+  extraPrice        Int    @default(0) @map("extra_price")
+  extraCostPrice    Int    @default(0) @map("extra_cost_price")
+
+  store     Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  @@index([storeId, orderItemId])
+  @@map("order_item_options")
+}
+
+model OrderPayment {
+  id              String   @id @default(uuid()) @db.Uuid
+  storeId         String   @map("store_id") @db.Uuid
+  orderId         String   @map("order_id") @db.Uuid
+  shiftId         String?  @map("shift_id") @db.Uuid
+  cashierId       String   @map("cashier_id") @db.Uuid
+  partIndex       Int      @default(1) @map("part_index")
+  splitLabel      String?  @map("split_label")
+  method          String
+  amount          Int
+  receivedAmount  Int?     @map("received_amount")
+  changeAmount    Int      @default(0) @map("change_amount")
+  referenceNumber String?  @map("reference_number")
+  paidAt          DateTime @default(now()) @map("paid_at")
+
+  store   Store  @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  shift   Shift? @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  cashier User   @relation(fields: [cashierId], references: [id])
+
+  @@index([storeId, orderId])
+  @@index([storeId, shiftId])
+  @@map("order_payments")
+}
+
+model CancelRequest {
+  id            String    @id @default(uuid()) @db.Uuid
+  storeId       String    @map("store_id") @db.Uuid
+  orderId       String    @map("order_id") @db.Uuid
+  requestedById String    @map("requested_by_id") @db.Uuid
+  approvedById  String?   @map("approved_by_id") @db.Uuid
+  reason        String
+  status        String    @default("pending")
+  decisionNote  String?   @map("decision_note")
+  decidedAt     DateTime? @map("decided_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  store       Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  order       Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  requestedBy User  @relation("CancelRequestedBy", fields: [requestedById], references: [id])
+  approvedBy  User? @relation("CancelApprovedBy", fields: [approvedById], references: [id])
+
+  @@index([storeId, status])
+  @@map("cancel_requests")
+}
+
+model StoreSettings {
+  storeId                String   @id @map("store_id") @db.Uuid
+  enableTablesOrderType  Boolean  @default(true) @map("enable_tables_order_type")
+  enableKitchenReceipt   Boolean  @default(true) @map("enable_kitchen_receipt")
+  enableReservations     Boolean  @default(false) @map("enable_reservations")
+  storeQrisImageUrl      String?  @map("store_qris_image_url")
+  timezone               String   @default("Asia/Jakarta")
+  taxEnabled             Boolean  @default(false) @map("tax_enabled")
+  taxRate                Decimal  @default(11) @map("tax_rate") @db.Decimal(5, 2)
+  taxInclusive           Boolean  @default(false) @map("tax_inclusive")
+  serviceEnabled         Boolean  @default(false) @map("service_enabled")
+  serviceRate            Decimal  @default(5) @map("service_rate") @db.Decimal(5, 2)
+  roundingUnit           Int      @default(0) @map("rounding_unit")
+  cashierMaxDiscountPct  Decimal  @default(10) @map("cashier_max_discount_pct") @db.Decimal(5, 2)
+  cashDiffAlertThreshold Int      @default(10000) @map("cash_diff_alert_threshold")
+  lowStockThreshold      Decimal  @default(5) @map("low_stock_threshold") @db.Decimal(12, 3)
+  txNotifMode            String   @default("every") @map("tx_notif_mode")
+  txNotifMinAmount       Int      @default(0) @map("tx_notif_min_amount")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@map("store_settings")
+}
+
+model ReceiptSettings {
+  storeId         String   @id @map("store_id") @db.Uuid
+  logoUrl         String?  @map("logo_url")
+  headerStoreName String?  @map("header_store_name")
+  address         String?
+  phone           String?
+  footerText      String?  @map("footer_text")
+  showCashierName Boolean  @default(true) @map("show_cashier_name")
+  showTableNumber Boolean  @default(true) @map("show_table_number")
+  showOrderType   Boolean  @default(true) @map("show_order_type")
+  showCustomerName Boolean @default(true) @map("show_customer_name")
+  showTaxDetail   Boolean  @default(true) @map("show_tax_detail")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@map("receipt_settings")
+}
+
+model PrintLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  storeId    String   @map("store_id") @db.Uuid
+  orderId    String?  @map("order_id") @db.Uuid
+  shiftId    String?  @map("shift_id") @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  deviceId   String?  @map("device_id") @db.Uuid
+  printType  String   @map("print_type")
+  copyNumber Int      @map("copy_number")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  store  Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  order  Order?  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  shift  Shift?  @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  user   User    @relation(fields: [userId], references: [id])
+  device Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([storeId, orderId])
+  @@map("print_logs")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  storeId    String   @map("store_id") @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  deviceId   String?  @map("device_id") @db.Uuid
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  details    Json
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  store  Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  user   User    @relation(fields: [userId], references: [id])
+  device Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([storeId, createdAt])
+  @@map("audit_logs")
+}
+
+model SyncChange {
+  seq        Int      @id @default(autoincrement())
+  storeId    String   @map("store_id") @db.Uuid
+  mutationId String   @map("mutation_id")
+  deviceId   String?  @map("device_id") @db.Uuid
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  action     String
+  payload    Json
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, mutationId])
+  @@index([storeId, seq])
+  @@map("sync_changes")
+}
