@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:bobkasir/app.dart';
+import 'package:bobkasir/core/database/app_database.dart';
 import 'package:bobkasir/core/sync/sync_engine.dart';
 import 'package:bobkasir/core/theme/bobkasir_theme.dart';
 import 'package:bobkasir/features/shared/widgets/app_shell.dart';
@@ -582,6 +585,80 @@ void main() {
       expect(emptyActionCalled, isTrue);
       expect(retryCalled, isTrue);
     });
+
+    testWidgets(
+        'OfflineBanner and ApprovalRequiredBanner wrap cleanly without overflow at width 320 and 1.3x text scale',
+        (WidgetTester tester) async {
+      await setViewportSize(tester, const Size(320, 640));
+
+      var syncTapped = false;
+      var authorizeTapped = false;
+
+      await tester.pumpWidget(
+        wrapWithTheme(
+          MediaQuery.withClampedTextScaling(
+            minScaleFactor: 1.3,
+            maxScaleFactor: 1.3,
+            child: Scaffold(
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.all(8),
+                child: Column(
+                  children: [
+                    OfflineBanner(
+                      pendingCount: 99999,
+                      onSyncTap: () => syncTapped = true,
+                    ),
+                    const SizedBox(height: 12),
+                    const OfflineBanner(pendingCount: 0),
+                    const SizedBox(height: 12),
+                    ApprovalRequiredBanner(
+                      pendingApprovalCount: 99999,
+                      onAuthorizeTap: () => authorizeTapped = true,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          BobKasirTheme.light(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Perangkat offline. 99999 data menunggu dikirim ke server.'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Perangkat sedang offline. Transaksi tetap berjalan lokal.'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Perlu otorisasi supervisor (99999 antrean sinkron)'),
+        findsOneWidget,
+      );
+
+      final syncBtn = find.widgetWithText(OutlinedButton, 'Coba Sinkron');
+      final authBtn = find.byKey(const Key('shell_sync_approval_btn'));
+      expectMinTapTarget(tester, syncBtn, reason: 'OfflineBanner sync button');
+      expectMinTapTarget(
+        tester,
+        authBtn,
+        reason: 'ApprovalRequiredBanner authorize button',
+      );
+
+      await tester.tap(syncBtn);
+      await tester.tap(authBtn);
+      await tester.pump();
+      expect(syncTapped, isTrue);
+      expect(authorizeTapped, isTrue);
+
+      // Verify wide width (>= 460 * 1.3) renders inline Row cleanly without overflow.
+      await setViewportSize(tester, const Size(768, 640));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('GoRouter Redirect Guards', () {
@@ -689,6 +766,239 @@ void main() {
         AppRoutes.pos,
       );
       expect(lockedPath, AppRoutes.subscription);
+    });
+
+    testWidgets(
+        'routerGuardProvider stays uninitialized on AsyncLoading holding /splash and recovers on data or error',
+        (WidgetTester tester) async {
+      await setViewportSize(tester, const Size(1280, 800));
+
+      final sessionController = StreamController<LocalSession?>();
+      addTearDown(sessionController.close);
+
+      late ProviderContainer container;
+      await tester.pumpWidget(
+        ProviderScope(
+          key: UniqueKey(),
+          overrides: [
+            ...defaultBobKasirOverrides(),
+            activeSessionStreamProvider
+                .overrideWith((ref) => sessionController.stream),
+            storeSettingsStreamProvider
+                .overrideWithValue(const AsyncData(null)),
+          ],
+          child: Consumer(
+            builder: (context, ref, _) {
+              container = ProviderScope.containerOf(context);
+              return const BobKasirApp();
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(container.read(routerGuardProvider).isInitialized, isFalse);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        AppRoutes.splash,
+      );
+      expect(find.byKey(const Key('page_splash')), findsOneWidget);
+
+      sessionController.add(null);
+      await tester.pumpAndSettle();
+
+      expect(container.read(routerGuardProvider).isInitialized, isTrue);
+      expect(container.read(routerGuardProvider).isAuthenticated, isFalse);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        AppRoutes.login,
+      );
+      expect(find.byKey(const Key('page_login')), findsOneWidget);
+
+      // Authenticated session emission moves router cleanly into /pos.
+      sessionController.add(
+        LocalSession(
+          id: 'default',
+          activeStoreId: 'store-1',
+          activeUserId: 'user-1',
+          activeDeviceId: 'device-1',
+          activeUserRole: 'owner',
+          activeUserName: 'Budi',
+          activeStoreName: 'Kedai Nusantara',
+          subscriptionStatus: 'active',
+          lastSyncSeq: 0,
+          hppHydrated: false,
+          updatedAt: DateTime(2026, 11, 15),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(container.read(routerGuardProvider).isInitialized, isTrue);
+      expect(container.read(routerGuardProvider).isAuthenticated, isTrue);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        AppRoutes.pos,
+      );
+    });
+
+    testWidgets(
+        'routerGuardProvider initializes on stream error instead of locking /splash',
+        (WidgetTester tester) async {
+      await setViewportSize(tester, const Size(1280, 800));
+
+      final sessionController = StreamController<LocalSession?>();
+      addTearDown(sessionController.close);
+
+      late ProviderContainer container;
+      await tester.pumpWidget(
+        ProviderScope(
+          key: UniqueKey(),
+          overrides: [
+            ...defaultBobKasirOverrides(),
+            activeSessionStreamProvider
+                .overrideWith((ref) => sessionController.stream),
+            storeSettingsStreamProvider
+                .overrideWithValue(const AsyncData(null)),
+          ],
+          child: Consumer(
+            builder: (context, ref, _) {
+              container = ProviderScope.containerOf(context);
+              return const BobKasirApp();
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(container.read(routerGuardProvider).isInitialized, isFalse);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        AppRoutes.splash,
+      );
+
+      sessionController.addError(StateError('sqlite init error'));
+      await tester.pumpAndSettle();
+
+      expect(container.read(routerGuardProvider).isInitialized, isTrue);
+      expect(container.read(routerGuardProvider).isAuthenticated, isFalse);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        AppRoutes.login,
+      );
+    });
+
+    testWidgets(
+        'subroute prefix guards block /catalog/new and /reservations/res-1 without sibling false matches',
+        (WidgetTester tester) async {
+      await setViewportSize(tester, const Size(1280, 800));
+
+      final blockedCatalogSubroute = await pumpWithGuard(
+        tester,
+        const RouterGuardState(
+          isAuthenticated: true,
+          role: 'kasir',
+        ),
+        '${AppRoutes.catalog}/new',
+      );
+      expect(blockedCatalogSubroute, AppRoutes.pos);
+
+      final blockedReservationSubroute = await pumpWithGuard(
+        tester,
+        const RouterGuardState(
+          isAuthenticated: true,
+          role: 'owner',
+          enableReservations: false,
+        ),
+        '${AppRoutes.reservations}/res-1',
+      );
+      expect(blockedReservationSubroute, AppRoutes.pos);
+
+      const kasirGuard = RouterGuardState(
+        isAuthenticated: true,
+        role: 'kasir',
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: kasirGuard,
+          matchedLocation: '${AppRoutes.catalog}/new',
+        ),
+        AppRoutes.pos,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: kasirGuard,
+          matchedLocation: '${AppRoutes.dashboard}/export',
+        ),
+        AppRoutes.pos,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: kasirGuard,
+          matchedLocation: '/dashboard-foo',
+        ),
+        isNull,
+      );
+
+      const ownerNoResGuard = RouterGuardState(
+        isAuthenticated: true,
+        role: 'owner',
+        enableReservations: false,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: ownerNoResGuard,
+          matchedLocation: '${AppRoutes.reservations}/res-1',
+        ),
+        AppRoutes.pos,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: ownerNoResGuard,
+          matchedLocation: '/reservations-summary',
+        ),
+        isNull,
+      );
+
+      const ownerResGuard = RouterGuardState(
+        isAuthenticated: true,
+        role: 'owner',
+        enableReservations: true,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: ownerResGuard,
+          matchedLocation: '${AppRoutes.reservations}/res-1',
+        ),
+        isNull,
+      );
+
+      const lockedOwnerGuard = RouterGuardState(
+        isAuthenticated: true,
+        role: 'owner',
+        isSubscriptionLocked: true,
+        enableReservations: true,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: lockedOwnerGuard,
+          matchedLocation: '${AppRoutes.catalog}/new',
+        ),
+        AppRoutes.subscription,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: lockedOwnerGuard,
+          matchedLocation: '${AppRoutes.reservations}/res-1',
+        ),
+        AppRoutes.subscription,
+      );
+      expect(
+        evaluateAppRedirect(
+          guard: lockedOwnerGuard,
+          matchedLocation: '${AppRoutes.orders}/ord-1',
+        ),
+        isNull,
+      );
     });
   });
 }

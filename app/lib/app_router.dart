@@ -71,45 +71,55 @@ class RouterGuardState {
       );
 }
 
+bool _matchesRoutePrefix(String location, String prefix) {
+  return location == prefix || location.startsWith('$prefix/');
+}
+
 String? evaluateAppRedirect({
   required RouterGuardState guard,
   required String matchedLocation,
 }) {
   if (!guard.isInitialized) {
-    return matchedLocation == AppRoutes.splash ? null : AppRoutes.splash;
+    return _matchesRoutePrefix(matchedLocation, AppRoutes.splash)
+        ? null
+        : AppRoutes.splash;
   }
 
   if (!guard.isAuthenticated) {
-    final allowedUnauth = matchedLocation == AppRoutes.login ||
-        matchedLocation == AppRoutes.register ||
-        matchedLocation == AppRoutes.acceptInvite ||
-        matchedLocation == AppRoutes.forgotPassword;
+    final allowedUnauth = _matchesRoutePrefix(matchedLocation, AppRoutes.login) ||
+        _matchesRoutePrefix(matchedLocation, AppRoutes.register) ||
+        _matchesRoutePrefix(matchedLocation, AppRoutes.acceptInvite) ||
+        _matchesRoutePrefix(matchedLocation, AppRoutes.forgotPassword);
     return allowedUnauth ? null : AppRoutes.login;
   }
 
   final role = guard.role.trim().toLowerCase();
   final canManageStore = role == 'owner' || role == 'manager';
 
-  if (AppRoutes.publicAuthRoutes.contains(matchedLocation) ||
+  if (AppRoutes.publicAuthRoutes
+          .any((route) => _matchesRoutePrefix(matchedLocation, route)) ||
       matchedLocation == '/') {
     return guard.isSubscriptionLocked ? AppRoutes.subscription : AppRoutes.pos;
   }
 
   if (guard.isSubscriptionLocked) {
-    final allowedLocked = matchedLocation == AppRoutes.subscription ||
-        matchedLocation == AppRoutes.settings ||
-        matchedLocation == AppRoutes.orders ||
-        (matchedLocation == AppRoutes.dashboard && canManageStore);
+    final allowedLocked =
+        _matchesRoutePrefix(matchedLocation, AppRoutes.subscription) ||
+            _matchesRoutePrefix(matchedLocation, AppRoutes.settings) ||
+            _matchesRoutePrefix(matchedLocation, AppRoutes.orders) ||
+            (_matchesRoutePrefix(matchedLocation, AppRoutes.dashboard) &&
+                canManageStore);
     return allowedLocked ? null : AppRoutes.subscription;
   }
 
-  if ((matchedLocation == AppRoutes.dashboard ||
-          matchedLocation == AppRoutes.catalog) &&
+  if ((_matchesRoutePrefix(matchedLocation, AppRoutes.dashboard) ||
+          _matchesRoutePrefix(matchedLocation, AppRoutes.catalog)) &&
       !canManageStore) {
     return AppRoutes.pos;
   }
 
-  if (matchedLocation == AppRoutes.reservations && !guard.enableReservations) {
+  if (_matchesRoutePrefix(matchedLocation, AppRoutes.reservations) &&
+      !guard.enableReservations) {
     return AppRoutes.pos;
   }
 
@@ -119,7 +129,8 @@ String? evaluateAppRedirect({
 final initialRouteLocationProvider = Provider<String>((ref) => AppRoutes.pos);
 
 final routerGuardProvider = Provider<RouterGuardState>((ref) {
-  final session = ref.watch(activeSessionStreamProvider).asData?.value;
+  final sessionAsync = ref.watch(activeSessionStreamProvider);
+  final session = sessionAsync.asData?.value;
   final settings = ref.watch(storeSettingsStreamProvider).asData?.value;
 
   final userId = session?.activeUserId;
@@ -131,7 +142,8 @@ final routerGuardProvider = Provider<RouterGuardState>((ref) {
   final isLocked = session?.subscriptionStatus == 'locked';
 
   return RouterGuardState(
-    isInitialized: true,
+    // Hold /splash only while the initial session query is loading.
+    isInitialized: sessionAsync.hasValue || sessionAsync.hasError,
     isAuthenticated: isAuthenticated,
     role: session?.activeUserRole ?? 'kasir',
     isSubscriptionLocked: isLocked,
@@ -285,15 +297,19 @@ class _AppShellContainer extends ConsumerWidget {
   });
 
   AppDestinationId _destinationForLocation(String location) {
-    if (location.startsWith(AppRoutes.orders)) return AppDestinationId.orders;
-    if (location.startsWith(AppRoutes.dashboard)) {
+    if (_matchesRoutePrefix(location, AppRoutes.orders)) {
+      return AppDestinationId.orders;
+    }
+    if (_matchesRoutePrefix(location, AppRoutes.dashboard)) {
       return AppDestinationId.dashboard;
     }
-    if (location.startsWith(AppRoutes.catalog)) return AppDestinationId.catalog;
-    if (location.startsWith(AppRoutes.reservations)) {
+    if (_matchesRoutePrefix(location, AppRoutes.catalog)) {
+      return AppDestinationId.catalog;
+    }
+    if (_matchesRoutePrefix(location, AppRoutes.reservations)) {
       return AppDestinationId.reservations;
     }
-    if (location.startsWith(AppRoutes.settings)) {
+    if (_matchesRoutePrefix(location, AppRoutes.settings)) {
       return AppDestinationId.settings;
     }
     return AppDestinationId.pos;

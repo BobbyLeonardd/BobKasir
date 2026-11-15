@@ -228,38 +228,21 @@ class OfflineBanner extends StatelessWidget {
         ? 'Perangkat offline. $pendingCount data menunggu dikirim ke server.'
         : 'Perangkat sedang offline. Transaksi tetap berjalan lokal.';
 
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: colors.surfaceAlt,
-        borderRadius: BobKasirRadii.buttonRadius,
-        border: Border.all(color: colors.border, width: 1),
-      ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.spaceBetween,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.cloud_off_outlined, size: 18, color: colors.text),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  detailText,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: colors.text,
-                        fontWeight: FontWeight.w600,
-                      ),
-                ),
-              ),
-            ],
+    return _StatusBanner(
+      borderColor: colors.border,
+      borderWidth: 1,
+      icon: Icons.cloud_off_outlined,
+      iconSize: 18,
+      iconColor: colors.text,
+      message: detailText,
+      messageStyle: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: colors.text,
+            fontWeight: FontWeight.w600,
           ),
-          if (onSyncTap != null)
-            OutlinedButton(
+      actionSpacing: 8,
+      action: onSyncTap == null
+          ? null
+          : OutlinedButton(
               onPressed: onSyncTap,
               style: OutlinedButton.styleFrom(
                 minimumSize: const Size(48, 48),
@@ -267,8 +250,6 @@ class OfflineBanner extends StatelessWidget {
               ),
               child: const Text('Coba Sinkron'),
             ),
-        ],
-      ),
     );
   }
 }
@@ -288,49 +269,119 @@ class ApprovalRequiredBanner extends StatelessWidget {
     final colors =
         Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
 
+    return _StatusBanner(
+      bannerKey: const Key('shell_sync_approval_banner'),
+      borderColor: colors.warning,
+      borderWidth: 1.5,
+      icon: Icons.verified_user_outlined,
+      iconSize: 20,
+      iconColor: colors.warning,
+      message:
+          'Perlu otorisasi supervisor ($pendingApprovalCount antrean sinkron)',
+      messageStyle: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: colors.text,
+            fontWeight: FontWeight.w700,
+          ),
+      actionSpacing: 12,
+      action: ElevatedButton.icon(
+        key: const Key('shell_sync_approval_btn'),
+        onPressed: onAuthorizeTap,
+        style: ElevatedButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        ),
+        icon: const Icon(Icons.lock_open_outlined, size: 18),
+        label: const Text('Otorisasi Sinkron'),
+      ),
+    );
+  }
+}
+
+class _StatusBanner extends StatelessWidget {
+  final Key? bannerKey;
+  final Color borderColor;
+  final double borderWidth;
+  final IconData icon;
+  final double iconSize;
+  final Color iconColor;
+  final String message;
+  final TextStyle? messageStyle;
+  final double actionSpacing;
+  final Widget? action;
+
+  const _StatusBanner({
+    this.bannerKey,
+    required this.borderColor,
+    required this.borderWidth,
+    required this.icon,
+    required this.iconSize,
+    required this.iconColor,
+    required this.message,
+    required this.messageStyle,
+    required this.actionSpacing,
+    this.action,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors =
+        Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
+
+    final messageRow = Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Icon(icon, size: iconSize, color: iconColor),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            message,
+            style: messageStyle,
+          ),
+        ),
+      ],
+    );
+
     return Container(
-      key: const Key('shell_sync_approval_banner'),
+      key: bannerKey,
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: colors.surfaceAlt,
         borderRadius: BobKasirRadii.buttonRadius,
-        border: Border.all(color: colors.warning, width: 1.5),
+        border: Border.all(color: borderColor, width: borderWidth),
       ),
-      child: Wrap(
-        spacing: 12,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.spaceBetween,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.verified_user_outlined, size: 20, color: colors.warning),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  'Perlu otorisasi supervisor ($pendingApprovalCount antrean sinkron)',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: colors.text,
-                        fontWeight: FontWeight.w700,
+      child: action == null
+          ? messageRow
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                final stackVertically =
+                    constraints.maxWidth < 460.0 * textScale.clamp(1.0, 2.0);
+                if (stackVertically) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      messageRow,
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: action,
                       ),
-                ),
-              ),
-            ],
-          ),
-          ElevatedButton.icon(
-            key: const Key('shell_sync_approval_btn'),
-            onPressed: onAuthorizeTap,
-            style: ElevatedButton.styleFrom(
-              minimumSize: const Size(48, 48),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    ],
+                  );
+                }
+
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(child: messageRow),
+                    SizedBox(width: actionSpacing),
+                    action!,
+                  ],
+                );
+              },
             ),
-            icon: const Icon(Icons.lock_open_outlined, size: 18),
-            label: const Text('Otorisasi Sinkron'),
-          ),
-        ],
-      ),
     );
   }
 }
