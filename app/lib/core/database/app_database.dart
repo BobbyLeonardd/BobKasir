@@ -479,6 +479,41 @@ class AppDatabase extends _$AppDatabase {
     await (update(syncOutbox)..where((s) => s.id.equals(id))).write(companion);
   }
 
+  Future<SyncOutboxData?> getOutboxItemById(int id) async {
+    return await (select(syncOutbox)..where((s) => s.id.equals(id))).getSingleOrNull();
+  }
+
+  Future<void> deleteOutboxItem(int id) async {
+    await (delete(syncOutbox)..where((s) => s.id.equals(id))).go();
+  }
+
+  Future<void> deleteOutboxItems(List<int> ids) async {
+    if (ids.isEmpty) return;
+    await (delete(syncOutbox)..where((s) => s.id.isIn(ids))).go();
+  }
+
+  Future<int> countOutboxByStatus(String status) async {
+    final countExp = syncOutbox.id.count();
+    final query = selectOnly(syncOutbox)
+      ..where(syncOutbox.status.equals(status))
+      ..addColumns([countExp]);
+    final result = await query.getSingle();
+    return result.read(countExp) ?? 0;
+  }
+
+  Future<void> updateOutboxPayload({
+    required int id,
+    required String payloadJson,
+    String? status,
+  }) async {
+    await (update(syncOutbox)..where((s) => s.id.equals(id))).write(
+      SyncOutboxCompanion(
+        payloadJson: Value(payloadJson),
+        status: status != null ? Value(status) : const Value.absent(),
+      ),
+    );
+  }
+
   Future<String> buildOfflineOutboxBackupJson() async {
     final outboxEntries = await (select(syncOutbox)
           ..where((s) => s.status.isIn(['pending', 'needs_approval', 'failed']))
