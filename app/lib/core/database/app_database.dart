@@ -28,6 +28,18 @@ class VariantGroupWithDetails {
   int get sortOrder => group.sortOrder;
 }
 
+class OrderWithDetails {
+  final Order order;
+  final List<OrderItem> items;
+  final List<OrderPayment> payments;
+
+  const OrderWithDetails({
+    required this.order,
+    required this.items,
+    required this.payments,
+  });
+}
+
 LazyDatabase openConnection() {
   return LazyDatabase(() async {
     final dbFolder = await getApplicationDocumentsDirectory();
@@ -114,36 +126,50 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Stream<List<VariantGroupWithDetails>> watchVariantGroups({String? productId}) {
-    return (select(variantGroups)..orderBy([
-      (g) => OrderingTerm.asc(g.sortOrder),
-      (g) => OrderingTerm.asc(g.name),
-    ]))
-        .watch()
-        .asyncMap((groups) async {
-      var filteredGroups = groups;
-      if (productId != null) {
-        final pvg = await (select(productVariantGroups)
-              ..where((p) => p.productId.equals(productId))
-              ..orderBy([(p) => OrderingTerm.asc(p.sortOrder)]))
-            .get();
-        final allowedIds = pvg.map((p) => p.variantGroupId).toSet();
-        filteredGroups = groups.where((g) => allowedIds.contains(g.id)).toList();
+    final joins = <Join>[
+      leftOuterJoin(
+        variantOptions,
+        variantOptions.groupId.equalsExp(variantGroups.id),
+      ),
+    ];
+
+    if (productId != null) {
+      joins.add(
+        innerJoin(
+          productVariantGroups,
+          productVariantGroups.variantGroupId.equalsExp(variantGroups.id) &
+              productVariantGroups.productId.equals(productId),
+        ),
+      );
+    }
+
+    final query = select(variantGroups).join(joins)
+      ..orderBy([
+        OrderingTerm.asc(variantGroups.sortOrder),
+        OrderingTerm.asc(variantGroups.name),
+        OrderingTerm.asc(variantOptions.sortOrder),
+        OrderingTerm.asc(variantOptions.name),
+      ]);
+
+    return query.watch().map((rows) {
+      final groupsMap = <String, VariantGroup>{};
+      final optionsMap = <String, List<VariantOption>>{};
+
+      for (final row in rows) {
+        final group = row.readTable(variantGroups);
+        groupsMap.putIfAbsent(group.id, () => group);
+        optionsMap.putIfAbsent(group.id, () => []);
+
+        final option = row.readTableOrNull(variantOptions);
+        if (option != null) {
+          optionsMap[group.id]!.add(option);
+        }
       }
 
-      final allOptions = await (select(variantOptions)..orderBy([
-        (o) => OrderingTerm.asc(o.sortOrder),
-        (o) => OrderingTerm.asc(o.name),
-      ])).get();
-
-      final optionsByGroup = <String, List<VariantOption>>{};
-      for (final opt in allOptions) {
-        optionsByGroup.putIfAbsent(opt.groupId, () => []).add(opt);
-      }
-
-      return filteredGroups.map((g) {
+      return groupsMap.values.map((g) {
         return VariantGroupWithDetails(
           group: g,
-          options: optionsByGroup[g.id] ?? const [],
+          options: optionsMap[g.id] ?? const [],
         );
       }).toList();
     });
@@ -198,6 +224,27 @@ class AppDatabase extends _$AppDatabase {
     }
     q.orderBy([(o) => OrderingTerm.desc(o.createdAt)]);
     return q.watch();
+  }
+
+  Stream<OrderWithDetails?> watchOrderWithDetails(String orderId) {
+    final query = select(orders).join([
+      leftOuterJoin(orderItems, orderItems.orderId.equalsExp(orders.id)),
+      leftOuterJoin(orderPayments, orderPayments.orderId.equalsExp(orders.id)),
+    ])..where(orders.id.equals(orderId));
+
+    return query.watch().asyncMap((_) async {
+      final order = await (select(orders)..where((o) => o.id.equals(orderId))).getSingleOrNull();
+      if (order == null) return null;
+
+      final items = await (select(orderItems)..where((i) => i.orderId.equals(orderId))).get();
+      final payments = await (select(orderPayments)..where((p) => p.orderId.equals(orderId))).get();
+
+      return OrderWithDetails(
+        order: order,
+        items: items,
+        payments: payments,
+      );
+    });
   }
 
   Stream<List<CancelRequest>> watchPendingCancelRequests() {
@@ -272,7 +319,7 @@ class AppDatabase extends _$AppDatabase {
         final product =
             await (select(products)..where((p) => p.id.equals(item.productId!))).getSingleOrNull();
         if (product != null && product.trackStock) {
-          final newStock = product.stockQty + item.qty;
+          final newStock = roundDecimalQty(product.stockQty + item.qty);
           await (update(products)..where((p) => p.id.equals(product.id))).write(
             ProductsCompanion(
               stockQty: Value(newStock),

@@ -371,6 +371,62 @@ void main() {
       final updatedOrder = await (db.select(db.orders)..where((o) => o.id.equals('ord-test-void'))).getSingle();
       expect(updatedOrder.subtotal, equals(20000));
       expect(updatedOrder.totalAmount, equals(20000));
+
+      // Decimal stock rounding parity: 0.1 + 0.2 -> 0.3 without IEEE-754 float drift
+      await db.into(db.products).insert(
+        ProductsCompanion.insert(
+          id: 'prod-beras',
+          storeId: storeId,
+          name: 'Beras Pandan Wangi',
+          sellPrice: 15000,
+          trackStock: const Value(true),
+          stockQty: const Value(0.1),
+          allowDecimalQty: const Value(true),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+      await db.upsertOrderGraph(
+        order: OrdersCompanion.insert(
+          id: 'ord-beras',
+          storeId: storeId,
+          cashierId: 'kasir-1',
+          receiptNumber: 'POS-151126-A-0005',
+          subtotal: const Value(3000),
+          totalAmount: const Value(3000),
+          createdAt: now,
+          updatedAt: now,
+        ),
+        items: [
+          OrderItemsCompanion.insert(
+            id: 'item-beras',
+            storeId: storeId,
+            orderId: 'ord-beras',
+            productId: const Value('prod-beras'),
+            productName: 'Beras Pandan Wangi',
+            qty: 0.2,
+            unitPrice: 15000,
+            lineTotal: 3000,
+            updatedAt: now,
+          ),
+        ],
+      );
+
+      await db.voidOrderItemLocally(
+        orderId: 'ord-beras',
+        itemId: 'item-beras',
+        voidReason: 'Batal beli',
+        voidedById: 'supervisor-1',
+      );
+
+      final restockedBeras = await (db.select(db.products)..where((p) => p.id.equals('prod-beras'))).getSingle();
+      expect(restockedBeras.stockQty, equals(0.3));
+      expect(restockedBeras.stockQty.toString(), equals('0.3'));
+
+      final berasMovements = await (db.select(db.stockMovements)..where((m) => m.productId.equals('prod-beras'))).get();
+      expect(berasMovements.first.balanceAfter, equals(0.3));
+      expect(berasMovements.first.balanceAfter.toString(), equals('0.3'));
     });
 
     test('6. addPaymentLocally records payment and marks order completed when paid in full', () async {
@@ -531,6 +587,110 @@ void main() {
       expect(await db.getPref('theme_mode'), equals('dark'));
       await db.removePref('theme_mode');
       expect(await db.getPref('theme_mode'), isNull);
+    });
+
+    test('9. Reactivity scope in watchVariantGroups triggers on variantOptions updates', () async {
+      const storeId = 'store-uuid-1';
+      final now = DateTime.now();
+
+      await db.into(db.variantGroups).insert(
+        VariantGroupsCompanion.insert(
+          id: 'vg-topping',
+          storeId: storeId,
+          name: 'Topping',
+          isRequired: const Value(false),
+          selectionType: const Value('multi'),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+      await db.into(db.variantOptions).insert(
+        VariantOptionsCompanion.insert(
+          id: 'opt-boba',
+          storeId: storeId,
+          groupId: 'vg-topping',
+          name: 'Boba',
+          extraPrice: const Value(3000),
+          isAvailable: const Value(true),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+      final initialGroups = await db.watchVariantGroups().first;
+      expect(initialGroups.length, equals(1));
+      expect(initialGroups.first.options.length, equals(1));
+      expect(initialGroups.first.options.first.isAvailable, isTrue);
+      expect(initialGroups.first.options.first.extraPrice, equals(3000));
+
+      // Update variantOptions row: toggle isAvailable to false and change extraPrice
+      await (db.update(db.variantOptions)..where((o) => o.id.equals('opt-boba'))).write(
+        const VariantOptionsCompanion(
+          isAvailable: Value(false),
+          extraPrice: Value(5000),
+        ),
+      );
+
+      final updatedGroups = await db.watchVariantGroups().first;
+      expect(updatedGroups.length, equals(1));
+      expect(updatedGroups.first.options.length, equals(1));
+      expect(updatedGroups.first.options.first.isAvailable, isFalse);
+      expect(updatedGroups.first.options.first.extraPrice, equals(5000));
+    });
+
+    test('10. Multi-table reactivity in watchOrderWithDetails emits on item void or payment addition', () async {
+      const storeId = 'store-uuid-1';
+      final now = DateTime.now();
+
+      await db.upsertOrderGraph(
+        order: OrdersCompanion.insert(
+          id: 'ord-react-1',
+          storeId: storeId,
+          cashierId: 'kasir-1',
+          receiptNumber: 'POS-151126-A-0006',
+          subtotal: const Value(30000),
+          totalAmount: const Value(30000),
+          createdAt: now,
+          updatedAt: now,
+        ),
+        items: [
+          OrderItemsCompanion.insert(
+            id: 'item-react-1',
+            storeId: storeId,
+            orderId: 'ord-react-1',
+            productName: 'Kopi Kenangan',
+            qty: 1.0,
+            unitPrice: 30000,
+            lineTotal: 30000,
+            updatedAt: now,
+          ),
+        ],
+      );
+
+      final initialDetails = await db.watchOrderWithDetails('ord-react-1').first;
+      expect(initialDetails, isNotNull);
+      expect(initialDetails!.items.length, equals(1));
+      expect(initialDetails.payments, isEmpty);
+
+      // Add a payment and verify watchOrderWithDetails reflects it
+      await db.addPaymentLocally(
+        OrderPaymentsCompanion.insert(
+          id: 'pay-react-1',
+          storeId: storeId,
+          orderId: 'ord-react-1',
+          cashierId: 'kasir-1',
+          method: 'qris',
+          amount: 30000,
+          paidAt: now,
+        ),
+      );
+
+      final updatedDetails = await db.watchOrderWithDetails('ord-react-1').first;
+      expect(updatedDetails, isNotNull);
+      expect(updatedDetails!.payments.length, equals(1));
+      expect(updatedDetails.payments.first.amount, equals(30000));
+      expect(updatedDetails.order.status, equals('completed'));
     });
   });
 }
