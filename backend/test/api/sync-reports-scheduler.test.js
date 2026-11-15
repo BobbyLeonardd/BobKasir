@@ -430,6 +430,21 @@ test('sync push isolates per-mutation errors and returns needs_approval for cash
       }
     };
 
+    // Missing product triggers per-mutation AppError (PRODUCT_NOT_FOUND) mapped to status 'error'
+    const missingProductOrder = {
+      mutationId: 'mut-order-missing-prod',
+      entityType: 'order',
+      entityId: '99999999-9999-4999-8999-999999999999',
+      action: 'create',
+      payload: {
+        id: '99999999-9999-4999-8999-999999999999',
+        receiptNumber: 'OFF-141126-D-0003',
+        orderType: 'take_away',
+        items: [{ productId: '00000000-0000-4000-8000-000000000000', qty: 1 }],
+        payments: [{ method: 'cash', amount: 10000 }]
+      }
+    };
+
     const validSecondOrder = {
       mutationId: 'mut-order-valid-2',
       entityType: 'order',
@@ -447,16 +462,20 @@ test('sync push isolates per-mutation errors and returns needs_approval for cash
     const batchRes = await ctx.request('POST', '/api/sync/push', {
       token: kasirToken,
       body: {
-        mutations: [validShift, kasirOverDiscountOrder, validSecondOrder]
+        mutations: [validShift, kasirOverDiscountOrder, missingProductOrder, validSecondOrder]
       }
     });
 
     assert.equal(batchRes.status, 200);
-    assert.equal(batchRes.json.results.length, 3);
+    assert.equal(batchRes.json.results.length, 4);
     assert.equal(batchRes.json.results[0].status, 'applied');
     assert.equal(batchRes.json.results[1].status, 'needs_approval');
     assert.equal(batchRes.json.results[1].code, 'SUPERVISOR_APPROVAL_REQUIRED');
-    assert.equal(batchRes.json.results[2].status, 'applied');
+    assert.equal(batchRes.json.results[1].httpStatus, 403);
+    assert.equal(batchRes.json.results[2].status, 'error');
+    assert.equal(batchRes.json.results[2].code, 'PRODUCT_NOT_FOUND');
+    assert.equal(batchRes.json.results[2].httpStatus, 404);
+    assert.equal(batchRes.json.results[3].status, 'applied');
   } finally {
     await ctx.close();
   }

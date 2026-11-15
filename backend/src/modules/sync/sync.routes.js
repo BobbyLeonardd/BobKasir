@@ -698,7 +698,7 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
             entityId: mut.entityId,
             code: err.code,
             message: err.message,
-            httpStatus: err.statusCode
+            httpStatus: err.status || err.statusCode
           };
         } else {
           throw err;
@@ -706,7 +706,7 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
       }
 
       results.push(outcome);
-      }
+    }
 
       if (fcm && negativeStockAlerts.length > 0) {
         const names = [...new Set(negativeStockAlerts.map((w) => w.productName))].slice(0, 3).join(', ');
