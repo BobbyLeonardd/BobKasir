@@ -64,6 +64,7 @@ function createOrdersRouter({ prisma, cfg, fcm, io, clock = () => new Date(), au
     '/',
     asyncHandler(async (req, res) => {
       const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+      const offset = Math.max(0, Number(req.query.offset || 0));
       const where = {
         storeId: req.auth.storeId,
         ...(req.query.status ? { status: String(req.query.status) } : {}),
@@ -73,6 +74,7 @@ function createOrdersRouter({ prisma, cfg, fcm, io, clock = () => new Date(), au
         where,
         include: ORDER_INCLUDE,
         orderBy: { createdAt: 'desc' },
+        skip: offset,
         take: limit
       });
       res.status(200).json({ orders: orders.map((o) => formatOrder(o, req.auth.role)) });

@@ -16,18 +16,23 @@ function createShiftsRouter({ prisma, fcm, io, clock = () => new Date(), authMid
     requireRole('owner', 'manager'),
     asyncHandler(async (req, res) => {
       const limit = Math.min(100, Math.max(1, Number(req.query.limit || 30)));
+      const offset = Math.max(0, Number(req.query.offset || 0));
+      const includeMovements = req.query.includeMovements === 'true';
       const where = {
         storeId: req.auth.storeId,
         ...(req.query.status ? { status: String(req.query.status) } : {}),
         ...(req.query.deviceId ? { deviceId: String(req.query.deviceId) } : {})
       };
+      const include = {
+        user: { select: { id: true, name: true, role: true } },
+        device: { select: { id: true, deviceName: true, deviceCode: true } },
+        ...(includeMovements ? { cashMovements: { orderBy: { createdAt: 'asc' } } } : {})
+      };
       const shifts = await prisma.shift.findMany({
         where,
-        include: {
-          user: { select: { id: true, name: true, role: true } },
-          device: { select: { id: true, deviceName: true, deviceCode: true } }
-        },
+        include,
         orderBy: { openedAt: 'desc' },
+        skip: offset,
         take: limit
       });
       res.status(200).json({ shifts });
@@ -156,6 +161,7 @@ function createShiftsRouter({ prisma, fcm, io, clock = () => new Date(), authMid
     writableMiddleware,
     validate(
       z.object({
+        id: z.string().min(1).optional(),
         type: z.enum(['cash_in', 'cash_out']),
         amount: z.number().int().positive(),
         reason: z.string().trim().min(1).max(200)
@@ -174,6 +180,7 @@ function createShiftsRouter({ prisma, fcm, io, clock = () => new Date(), authMid
 
       const movement = await prisma.cashMovement.create({
         data: {
+          ...(req.body.id ? { id: req.body.id } : {}),
           storeId: req.auth.storeId,
           shiftId: shift.id,
           userId: req.auth.userId,
@@ -182,6 +189,16 @@ function createShiftsRouter({ prisma, fcm, io, clock = () => new Date(), authMid
           reason: req.body.reason,
           createdAt: now
         }
+      });
+
+      await appendSyncChange(prisma, {
+        storeId: req.auth.storeId,
+        entityType: 'cash_movement',
+        entityId: movement.id,
+        action: 'upsert',
+        payload: movement,
+        deviceId: req.auth.deviceId,
+        now
       });
 
       await recordAuditLog(prisma, {
@@ -195,6 +212,40 @@ function createShiftsRouter({ prisma, fcm, io, clock = () => new Date(), authMid
         now
       });
       res.status(201).json({ movement });
+    })
+  );
+
+  router.post(
+    '/:id/drawer-open',
+    writableMiddleware,
+    validate(
+      z.object({
+        reason: z.string().trim().min(1).max(200)
+      })
+    ),
+    asyncHandler(async (req, res) => {
+      const now = clock();
+      const shift = await prisma.shift.findFirst({
+        where: { id: req.params.id, storeId: req.auth.storeId }
+      });
+      if (!shift) throw new AppError(404, 'SHIFT_NOT_FOUND', 'Shift tidak ditemukan.');
+      if (req.auth.role === 'kasir' && shift.userId !== req.auth.userId && shift.deviceId !== req.auth.deviceId) {
+        throw new AppError(403, 'FORBIDDEN', 'Kasir hanya dapat membuka laci pada shift miliknya.');
+      }
+      if (shift.status !== 'open') throw new AppError(400, 'SHIFT_CLOSED', 'Shift sudah ditutup.');
+
+      const log = await recordAuditLog(prisma, {
+        storeId: req.auth.storeId,
+        userId: req.auth.userId,
+        deviceId: req.auth.deviceId,
+        action: 'cash_drawer.manual_open',
+        entityType: 'shift',
+        entityId: shift.id,
+        details: { reason: req.body.reason },
+        now
+      });
+
+      res.status(201).json({ logged: true, auditId: log.id });
     })
   );
 

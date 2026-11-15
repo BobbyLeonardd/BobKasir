@@ -393,3 +393,185 @@ test('tiered order cancel request workflow restores stock and logs cash refund',
     await ctx.close();
   }
 });
+
+test('manual drawer audit endpoint, cash movement sync with client ID, and history pagination', async () => {
+  const ctx = await createTestContext();
+  try {
+    const { ownerToken, kasirToken, esTeh } = await seedPosContext(ctx);
+
+    // Kasir opens shift 1
+    const openShift1 = await ctx.request('POST', '/api/shifts/open', {
+      token: kasirToken,
+      body: { openingCash: 100000 }
+    });
+    assert.equal(openShift1.status, 201);
+    const shift1Id = openShift1.json.shift.id;
+
+    // 1. Drawer-open endpoint validation and audit log recording
+    const emptyReason = await ctx.request('POST', `/api/shifts/${shift1Id}/drawer-open`, {
+      token: kasirToken,
+      body: { reason: '   ' }
+    });
+    assert.equal(emptyReason.status, 400);
+
+    const drawerOpen = await ctx.request('POST', `/api/shifts/${shift1Id}/drawer-open`, {
+      token: kasirToken,
+      body: { reason: 'Tukar uang kembalian' }
+    });
+    assert.equal(drawerOpen.status, 201);
+    assert.equal(drawerOpen.json.logged, true);
+    assert.ok(drawerOpen.json.auditId);
+
+    const auditLogs = await ctx.request('GET', '/api/audit-logs?action=cash_drawer.manual_open', {
+      token: ownerToken
+    });
+    assert.equal(auditLogs.status, 200);
+    const manualOpenLog = auditLogs.json.logs.find((l) => l.id === drawerOpen.json.auditId);
+    assert.ok(manualOpenLog);
+    assert.equal(manualOpenLog.action, 'cash_drawer.manual_open');
+    assert.equal(manualOpenLog.entityType, 'shift');
+    assert.equal(manualOpenLog.entityId, shift1Id);
+    assert.equal(manualOpenLog.details.reason, 'Tukar uang kembalian');
+
+    // 2. Cash movement creation with client-supplied UUID and sync change tracking
+    const prePull = await ctx.request('GET', '/api/sync/pull?sinceSeq=0', { token: kasirToken });
+    const seqBefore = prePull.json.currentSeq;
+
+    const clientMovementId = 'a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d';
+    const movementRes = await ctx.request('POST', `/api/shifts/${shift1Id}/cash-movements`, {
+      token: kasirToken,
+      body: {
+        id: clientMovementId,
+        type: 'cash_in',
+        amount: 50000,
+        reason: 'Modal tambahan kasir'
+      }
+    });
+    assert.equal(movementRes.status, 201);
+    assert.equal(movementRes.json.movement.id, clientMovementId);
+    assert.equal(movementRes.json.movement.amount, 50000);
+
+    const syncPull = await ctx.request('GET', `/api/sync/pull?sinceSeq=${seqBefore}`, {
+      token: kasirToken
+    });
+    assert.equal(syncPull.status, 200);
+    const syncMovement = syncPull.json.changes.find(
+      (c) => c.entityType === 'cash_movement' && c.entityId === clientMovementId
+    );
+    assert.ok(syncMovement);
+    assert.equal(syncMovement.payload.id, clientMovementId);
+    assert.equal(syncMovement.payload.amount, 50000);
+    assert.equal(syncMovement.payload.reason, 'Modal tambahan kasir');
+
+    // 3. Order pagination (limit & offset)
+    ctx.advanceMs(1000);
+    const order1 = await ctx.request('POST', '/api/orders', {
+      token: kasirToken,
+      body: {
+        items: [{ productId: esTeh.id, qty: 1 }],
+        payments: [{ method: 'cash', amount: 8000 }]
+      }
+    });
+    ctx.advanceMs(1000);
+    const order2 = await ctx.request('POST', '/api/orders', {
+      token: kasirToken,
+      body: {
+        items: [{ productId: esTeh.id, qty: 1 }],
+        payments: [{ method: 'cash', amount: 8000 }]
+      }
+    });
+    ctx.advanceMs(1000);
+    const order3 = await ctx.request('POST', '/api/orders', {
+      token: kasirToken,
+      body: {
+        items: [{ productId: esTeh.id, qty: 1 }],
+        payments: [{ method: 'cash', amount: 8000 }]
+      }
+    });
+    assert.equal(order1.status, 201);
+    assert.equal(order2.status, 201);
+    assert.equal(order3.status, 201);
+
+    const ordersPage1 = await ctx.request('GET', '/api/orders?limit=2&offset=0', {
+      token: ownerToken
+    });
+    assert.equal(ordersPage1.status, 200);
+    assert.equal(ordersPage1.json.orders.length, 2);
+    assert.equal(ordersPage1.json.orders[0].id, order3.json.order.id);
+    assert.equal(ordersPage1.json.orders[1].id, order2.json.order.id);
+
+    const ordersPage2 = await ctx.request('GET', '/api/orders?limit=2&offset=2', {
+      token: ownerToken
+    });
+    assert.equal(ordersPage2.status, 200);
+    assert.equal(ordersPage2.json.orders.length, 1);
+    assert.equal(ordersPage2.json.orders[0].id, order1.json.order.id);
+    assert.ok(!ordersPage1.json.orders.some((o) => o.id === ordersPage2.json.orders[0].id));
+
+    // 4. Shift pagination and cash movements hydration
+    await ctx.request('POST', `/api/shifts/${shift1Id}/close`, {
+      token: kasirToken,
+      body: { countedCash: 174000 }
+    });
+
+    ctx.advanceMs(10000);
+    const openShift2 = await ctx.request('POST', '/api/shifts/open', {
+      token: kasirToken,
+      body: { openingCash: 150000 }
+    });
+    assert.equal(openShift2.status, 201);
+    const shift2Id = openShift2.json.shift.id;
+
+    await ctx.request('POST', `/api/shifts/${shift2Id}/cash-movements`, {
+      token: kasirToken,
+      body: {
+        type: 'cash_out',
+        amount: 25000,
+        reason: 'Beli galon air mineral'
+      }
+    });
+
+    await ctx.request('POST', `/api/shifts/${shift2Id}/close`, {
+      token: kasirToken,
+      body: { countedCash: 125000 }
+    });
+
+    ctx.advanceMs(10000);
+    const openShift3 = await ctx.request('POST', '/api/shifts/open', {
+      token: kasirToken,
+      body: { openingCash: 200000 }
+    });
+    assert.equal(openShift3.status, 201);
+    const shift3Id = openShift3.json.shift.id;
+
+    // Shift list ordered by openedAt desc: shift3 (0), shift2 (1), shift1 (2)
+    // Offset 1, limit 1 should return shift2 with cashMovements hydrated
+    const paginatedShifts = await ctx.request('GET', '/api/shifts?limit=1&offset=1&includeMovements=true', {
+      token: ownerToken
+    });
+    assert.equal(paginatedShifts.status, 200);
+    assert.equal(paginatedShifts.json.shifts.length, 1);
+    assert.equal(paginatedShifts.json.shifts[0].id, shift2Id);
+    assert.ok(Array.isArray(paginatedShifts.json.shifts[0].cashMovements));
+    assert.equal(paginatedShifts.json.shifts[0].cashMovements.length, 1);
+    assert.equal(paginatedShifts.json.shifts[0].cashMovements[0].reason, 'Beli galon air mineral');
+
+    // Without includeMovements, cashMovements relation should not be present
+    const shiftNoMovements = await ctx.request('GET', '/api/shifts?limit=1&offset=1', {
+      token: ownerToken
+    });
+    assert.equal(shiftNoMovements.status, 200);
+    assert.equal(shiftNoMovements.json.shifts.length, 1);
+    assert.equal(shiftNoMovements.json.shifts[0].cashMovements, undefined);
+
+    // Kasir can access GET /api/shifts/current?includeMovements=true for active open shift
+    const currentShiftRes = await ctx.request('GET', '/api/shifts/current?includeMovements=true', {
+      token: kasirToken
+    });
+    assert.equal(currentShiftRes.status, 200);
+    assert.equal(currentShiftRes.json.shift.id, shift3Id);
+    assert.ok(Array.isArray(currentShiftRes.json.shift.cashMovements));
+  } finally {
+    await ctx.close();
+  }
+});
