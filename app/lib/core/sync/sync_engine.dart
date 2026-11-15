@@ -57,17 +57,57 @@ class SyncStatus {
   @override
   String toString() =>
       'SyncStatus(connectivity: $connectivity, isSyncing: $isSyncing, pending: $pendingCount, needsApproval: $needsApprovalCount, isBackfilling: $isBackfillingHistory, lastSyncAt: $lastSyncAt, lastError: $lastError)';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SyncStatus &&
+          other.connectivity == connectivity &&
+          other.isSyncing == isSyncing &&
+          other.pendingCount == pendingCount &&
+          other.needsApprovalCount == needsApprovalCount &&
+          other.isBackfillingHistory == isBackfillingHistory &&
+          other.lastSyncAt == lastSyncAt &&
+          other.lastError == lastError;
+
+  @override
+  int get hashCode => Object.hash(
+        connectivity,
+        isSyncing,
+        pendingCount,
+        needsApprovalCount,
+        isBackfillingHistory,
+        lastSyncAt,
+        lastError,
+      );
 }
 
-/// Riverpod providers for SyncEngine and SyncStatus
+/// Riverpod providers for SyncEngine and reactive SyncStatus.
 final syncEngineProvider = Provider<SyncEngine>((ref) {
   throw UnimplementedError('syncEngineProvider must be overridden in ProviderScope');
 });
 
-final syncStatusProvider = Provider<SyncStatus>((ref) {
-  final engine = ref.watch(syncEngineProvider);
-  return engine.status;
-});
+class SyncStatusNotifier extends Notifier<SyncStatus> {
+  @override
+  SyncStatus build() {
+    final engine = ref.watch(syncEngineProvider);
+    void listener() {
+      state = engine.status;
+    }
+
+    engine.addListener(listener);
+    ref.onDispose(() {
+      if (!engine.isDisposed) {
+        engine.removeListener(listener);
+      }
+    });
+    return engine.status;
+  }
+}
+
+final syncStatusProvider = NotifierProvider<SyncStatusNotifier, SyncStatus>(
+  SyncStatusNotifier.new,
+);
 
 /// Hybrid Chronological FIFO SyncEngine orchestrating local Drift SQLite outbox
 /// processing, file uploads, REST replays, supervisor authorization recovery,
@@ -80,6 +120,7 @@ class SyncEngine extends ChangeNotifier {
 
   Completer<void>? _syncCompleter;
   SyncStatus _status = const SyncStatus();
+  bool _disposed = false;
 
   SyncEngine({
     required this.db,
@@ -90,11 +131,22 @@ class SyncEngine extends ChangeNotifier {
 
   SyncStatus get status => _status;
   SyncStatus get state => _status;
+  bool get isDisposed => _disposed;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   void _updateStatus(SyncStatus Function(SyncStatus current) updater) {
+    if (_disposed) return;
     _status = updater(_status);
     notifyListeners();
   }
+
+  static bool _isTestFailure(Object error) =>
+      error.runtimeType.toString().contains('TestFailure');
 
   Future<void> refreshCounts() async {
     final pending = await db.countOutboxByStatus('pending');
@@ -113,6 +165,7 @@ class SyncEngine extends ChangeNotifier {
     final completer = Completer<void>();
     _syncCompleter = completer;
 
+    bool didComplete = false;
     try {
       _updateStatus((s) => s.copyWith(isSyncing: true, clearLastError: true));
       await refreshCounts();
@@ -124,7 +177,9 @@ class SyncEngine extends ChangeNotifier {
       if (!hasTransientHalt) {
         await pullSync();
       }
-    } catch (e) {
+      didComplete = true;
+    } on Exception catch (e) {
+      if (_isTestFailure(e)) rethrow;
       final isTransient = isTransientError(e);
       _updateStatus((s) => s.copyWith(
             lastError: e.toString(),
@@ -134,11 +189,20 @@ class SyncEngine extends ChangeNotifier {
       await refreshCounts();
       _updateStatus((s) => s.copyWith(
             isSyncing: false,
-            lastSyncAt: _status.connectivity ? clock() : s.lastSyncAt,
+            lastSyncAt:
+                (didComplete && _status.connectivity) ? clock() : s.lastSyncAt,
           ));
       _syncCompleter = null;
       completer.complete();
     }
+  }
+
+  Future<List<SyncOutboxData>> _loadPendingOutboxByIds(List<int> ids) {
+    if (ids.isEmpty) return Future.value(const []);
+    return (db.select(db.syncOutbox)
+          ..where((s) => s.id.isIn(ids) & s.status.equals('pending'))
+          ..orderBy([(s) => OrderingTerm.asc(s.id)]))
+        .get();
   }
 
   /// Processes `sync_outbox` strictly ascending by autoinc `id`.
@@ -171,7 +235,12 @@ class SyncEngine extends ChangeNotifier {
     }
 
     for (final group in groups) {
-      final first = group.first;
+      // Re-fetch latest rows from SQLite so file_upload URL patches are observed.
+      final freshGroup =
+          await _loadPendingOutboxByIds(group.map((r) => r.id).toList());
+      if (freshGroup.isEmpty) continue;
+
+      final first = freshGroup.first;
       if (first.kind == 'file_upload') {
         final halted = await _processFileUpload(first);
         if (halted) return true;
@@ -179,7 +248,7 @@ class SyncEngine extends ChangeNotifier {
         final halted = await _processRestReplay(first);
         if (halted) return true;
       } else if (first.kind == 'sync_push') {
-        final halted = await _processSyncPushGroup(group);
+        final halted = await _processSyncPushGroup(freshGroup);
         if (halted) return true;
       }
     }
@@ -233,21 +302,25 @@ class SyncEngine extends ChangeNotifier {
         // 2. Inject uploadedUrl into subsequent pending outbox rows for this entityId
         final allPending = await db.getPendingOutboxFifo();
         for (final pending in allPending) {
-          if (pending.id > row.id && pending.entityId == row.entityId) {
+          if (pending.id > row.id &&
+              pending.entityId == row.entityId &&
+              pending.entityType == row.entityType) {
             try {
-              final pMap = jsonDecode(pending.payloadJson) as Map<String, dynamic>;
-              if (row.entityType == 'product') {
-                pMap['imageUrl'] = uploadedUrl;
-              } else if (row.entityType == 'store_settings') {
-                pMap['storeQrisImageUrl'] = uploadedUrl;
-              } else if (row.entityType == 'receipt_settings') {
-                pMap['logoUrl'] = uploadedUrl;
+              final decoded = jsonDecode(pending.payloadJson);
+              if (decoded is Map<String, dynamic>) {
+                if (row.entityType == 'product') {
+                  decoded['imageUrl'] = uploadedUrl;
+                } else if (row.entityType == 'store_settings') {
+                  decoded['storeQrisImageUrl'] = uploadedUrl;
+                } else if (row.entityType == 'receipt_settings') {
+                  decoded['logoUrl'] = uploadedUrl;
+                }
+                await db.updateOutboxPayload(
+                  id: pending.id,
+                  payloadJson: jsonEncode(decoded),
+                );
               }
-              await db.updateOutboxPayload(
-                id: pending.id,
-                payloadJson: jsonEncode(pMap),
-              );
-            } catch (_) {}
+            } on FormatException catch (_) {}
           }
         }
       }
@@ -255,7 +328,8 @@ class SyncEngine extends ChangeNotifier {
       await db.deleteOutboxItem(row.id);
       _updateStatus((s) => s.copyWith(connectivity: true));
       return false;
-    } catch (err) {
+    } on Exception catch (err) {
+      if (_isTestFailure(err)) rethrow;
       if (isTransientError(err)) {
         await db.updateOutboxStatus(
           id: row.id,
@@ -306,7 +380,8 @@ class SyncEngine extends ChangeNotifier {
       await db.deleteOutboxItem(row.id);
       _updateStatus((s) => s.copyWith(connectivity: true));
       return false;
-    } catch (err) {
+    } on Exception catch (err) {
+      if (_isTestFailure(err)) rethrow;
       if (isTransientError(err)) {
         await db.updateOutboxStatus(
           id: row.id,
@@ -408,7 +483,8 @@ class SyncEngine extends ChangeNotifier {
 
       _updateStatus((s) => s.copyWith(connectivity: true));
       return false;
-    } catch (err) {
+    } on Exception catch (err) {
+      if (_isTestFailure(err)) rethrow;
       if (isTransientError(err)) {
         for (final row in group) {
           await db.updateOutboxStatus(
@@ -516,7 +592,9 @@ class SyncEngine extends ChangeNotifier {
             trialEndsIso = payload.trialStartedAt?.toUtc().toIso8601String();
             serverTimeIso = payload.serverTime?.toUtc().toIso8601String();
           }
-        } catch (_) {}
+        } on Exception catch (err) {
+          if (_isTestFailure(err)) rethrow;
+        }
       }
 
       final userRole = session?.activeUserRole;

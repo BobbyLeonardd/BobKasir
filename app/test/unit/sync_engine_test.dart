@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:bobkasir/core/database/app_database.dart';
@@ -595,7 +596,7 @@ void main() {
           ),
         );
 
-        await db.enqueueOutboxItem(
+        final prodCreateId = await db.enqueueOutboxItem(
           SyncOutboxCompanion.insert(
             mutationId: 'mut-create-prod-1',
             kind: 'sync_push',
@@ -624,11 +625,11 @@ void main() {
           return {'url': 'https://s3.bobkasir.test/products/uuid-prod-1.jpg'};
         };
 
+        String? capturedImageUrl;
         fakeApi.postHandlers['/api/sync/push'] = (call) {
           final mutations = call.data['mutations'] as List;
-          // Verify the queued mutation payload had imageUrl injected before push!
           final prodMut = mutations.firstWhere((m) => m['mutationId'] == 'mut-create-prod-1');
-          expect(prodMut['payload']['imageUrl'], 'https://s3.bobkasir.test/products/uuid-prod-1.jpg');
+          capturedImageUrl = prodMut['payload']['imageUrl'] as String?;
           return {
             'results': mutations.map((m) => {'mutationId': m['mutationId'], 'status': 'applied'}).toList(),
           };
@@ -636,9 +637,14 @@ void main() {
 
         await syncEngine.syncNow();
 
-        // Verify file upload row deleted, product row imageUrl updated
+        // Verify the queued mutation payload had imageUrl injected before push and was applied/deleted
+        expect(capturedImageUrl, 'https://s3.bobkasir.test/products/uuid-prod-1.jpg');
+
         final uploadRow = await db.getOutboxItemById(fileUploadId);
         expect(uploadRow, isNull);
+
+        final prodCreateRow = await db.getOutboxItemById(prodCreateId);
+        expect(prodCreateRow, isNull);
 
         final prodRow = await (db.select(db.products)..where((p) => p.id.equals('prod-local-1'))).getSingle();
         expect(prodRow.imageUrl, 'https://s3.bobkasir.test/products/uuid-prod-1.jpg');
@@ -820,6 +826,231 @@ void main() {
 
         final ownerSession = await (db.select(db.localSessions)..limit(1)).getSingle();
         expect(ownerSession.hppHydrated, isTrue);
+      },
+    );
+
+    test(
+      '5. file_upload patches subsequent rest_replay payload URL before execution',
+      () async {
+        await db.into(db.storeSettingsLocal).insert(
+          StoreSettingsLocalCompanion.insert(
+            storeId: 'store-test-1',
+            updatedAt: DateTime.parse('2026-11-15T07:00:00Z'),
+          ),
+        );
+
+        final uploadId = await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-file-qris',
+            kind: 'file_upload',
+            entityType: 'store_settings',
+            entityId: 'store-test-1',
+            action: 'upload',
+            endpoint: const Value('/api/uploads'),
+            payloadJson: '{"filePath":"/tmp/qris.png","folder":"qris"}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T07:00:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T07:00:00Z'),
+          ),
+        );
+
+        final replayId = await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-patch-settings',
+            kind: 'rest_replay',
+            entityType: 'store_settings',
+            entityId: 'store-test-1',
+            action: 'store_settings:update',
+            endpoint: const Value('/api/store/settings'),
+            method: const Value('PATCH'),
+            payloadJson: '{"storeQrisImageUrl":null,"taxEnabled":true}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T07:01:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T07:01:00Z'),
+          ),
+        );
+
+        fakeApi.uploadHandlers['/api/uploads'] = (call) {
+          return {'url': 'https://s3.bobkasir.test/qris/store-1.png'};
+        };
+
+        String? capturedQrisUrl;
+        fakeApi.patchHandlers['/api/store/settings'] = (call) {
+          capturedQrisUrl = (call.data as Map<String, dynamic>)['storeQrisImageUrl'] as String?;
+          return {'settings': {'storeId': 'store-test-1'}};
+        };
+
+        await syncEngine.syncNow();
+
+        expect(capturedQrisUrl, 'https://s3.bobkasir.test/qris/store-1.png');
+        expect(await db.getOutboxItemById(uploadId), isNull);
+        expect(await db.getOutboxItemById(replayId), isNull);
+      },
+    );
+
+    test(
+      '6. Riverpod syncStatusProvider updates reactively across syncNow() idle -> syncing -> synced and error transitions',
+      () async {
+        final container = ProviderContainer(
+          overrides: [
+            syncEngineProvider.overrideWithValue(syncEngine),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final observed = <SyncStatus>[];
+        container.listen<SyncStatus>(
+          syncStatusProvider,
+          (prev, next) => observed.add(next),
+          fireImmediately: true,
+        );
+
+        expect(observed.length, 1);
+        expect(observed.first.isSyncing, isFalse);
+        expect(observed.first.lastSyncAt, isNull);
+        expect(observed.first.connectivity, isTrue);
+
+        // Success transition: idle -> syncing -> synced
+        await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-riverpod-1',
+            kind: 'sync_push',
+            entityType: 'order',
+            entityId: 'ord-rp-1',
+            action: 'order:create',
+            payloadJson: '{"id":"ord-rp-1"}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T11:00:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T11:00:00Z'),
+          ),
+        );
+
+        fakeApi.postHandlers['/api/sync/push'] = (call) {
+          final mutations = call.data['mutations'] as List;
+          return {
+            'results': mutations.map((m) => {'mutationId': m['mutationId'], 'status': 'applied'}).toList(),
+          };
+        };
+
+        await container.read(syncEngineProvider).syncNow();
+
+        expect(observed.any((s) => s.isSyncing == true), isTrue);
+        expect(observed.last.isSyncing, isFalse);
+        expect(observed.last.connectivity, isTrue);
+        expect(observed.last.pendingCount, 0);
+        expect(observed.last.lastSyncAt, DateTime.parse('2026-11-15T12:00:00Z'));
+        expect(container.read(syncStatusProvider).lastSyncAt, DateTime.parse('2026-11-15T12:00:00Z'));
+
+        // Error transition: syncing -> error (connectivity false, lastError set)
+        observed.clear();
+        fakeApi.getHandlers['/api/sync/pull'] = (call) {
+          throw AppApiException.network(message: 'Offline during pull');
+        };
+
+        await container.read(syncEngineProvider).syncNow();
+
+        expect(observed.any((s) => s.isSyncing == true), isTrue);
+        expect(observed.last.isSyncing, isFalse);
+        expect(observed.last.connectivity, isFalse);
+        expect(observed.last.lastError, contains('Offline during pull'));
+      },
+    );
+
+    test(
+      '7. StateError and TestFailure inside API mock propagate instead of being swallowed into failed status',
+      () async {
+        // Case A: StateError inside POST /api/sync/push
+        final pushId = await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-err-push',
+            kind: 'sync_push',
+            entityType: 'order',
+            entityId: 'ord-err-1',
+            action: 'order:create',
+            payloadJson: '{"id":"ord-err-1"}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T11:00:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T11:00:00Z'),
+          ),
+        );
+
+        fakeApi.postHandlers['/api/sync/push'] = (call) {
+          throw StateError('Simulated programming error in mock');
+        };
+
+        await expectLater(syncEngine.syncNow(), throwsA(isA<StateError>()));
+        final pushRowAfterStateErr = await db.getOutboxItemById(pushId);
+        expect(pushRowAfterStateErr, isNotNull);
+        expect(pushRowAfterStateErr!.status, 'pending');
+        expect(syncEngine.status.isSyncing, isFalse);
+
+        // Case B: TestFailure inside POST /api/sync/push
+        fakeApi.postHandlers['/api/sync/push'] = (call) {
+          expect('actual', 'expected');
+          return {'results': []};
+        };
+
+        await expectLater(syncEngine.syncNow(), throwsA(isA<TestFailure>()));
+        final pushRowAfterTestFail = await db.getOutboxItemById(pushId);
+        expect(pushRowAfterTestFail, isNotNull);
+        expect(pushRowAfterTestFail!.status, 'pending');
+        expect(syncEngine.status.isSyncing, isFalse);
+
+        // Clean up push item before testing rest_replay & file_upload
+        await db.deleteOutboxItem(pushId);
+
+        // Case C: TestFailure inside rest_replay handler
+        final replayId = await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-err-replay',
+            kind: 'rest_replay',
+            entityType: 'cash_movement',
+            entityId: 'cm-err-1',
+            action: 'cash_movement',
+            endpoint: const Value('/api/shifts/s-1/cash-movements'),
+            method: const Value('POST'),
+            payloadJson: '{"amount":1000}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T11:05:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T11:05:00Z'),
+          ),
+        );
+
+        fakeApi.postHandlers['/api/shifts/s-1/cash-movements'] = (call) {
+          fail('Simulated assertion failure in rest_replay');
+        };
+
+        await expectLater(syncEngine.syncNow(), throwsA(isA<TestFailure>()));
+        final replayRow = await db.getOutboxItemById(replayId);
+        expect(replayRow, isNotNull);
+        expect(replayRow!.status, 'pending');
+
+        await db.deleteOutboxItem(replayId);
+
+        // Case D: StateError inside file_upload handler
+        final uploadId = await db.enqueueOutboxItem(
+          SyncOutboxCompanion.insert(
+            mutationId: 'mut-err-upload',
+            kind: 'file_upload',
+            entityType: 'product',
+            entityId: 'p-err-1',
+            action: 'upload',
+            endpoint: const Value('/api/uploads'),
+            payloadJson: '{"filePath":"/tmp/a.jpg","folder":"products"}',
+            clientUpdatedAt: DateTime.parse('2026-11-15T11:10:00Z'),
+            status: 'pending',
+            createdAt: DateTime.parse('2026-11-15T11:10:00Z'),
+          ),
+        );
+
+        fakeApi.uploadHandlers['/api/uploads'] = (call) {
+          throw StateError('Unexpected upload bug');
+        };
+
+        await expectLater(syncEngine.syncNow(), throwsA(isA<StateError>()));
+        final uploadRow = await db.getOutboxItemById(uploadId);
+        expect(uploadRow, isNotNull);
+        expect(uploadRow!.status, 'pending');
       },
     );
   });
