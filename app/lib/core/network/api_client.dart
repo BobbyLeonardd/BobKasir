@@ -71,7 +71,7 @@ class DioApiClient implements ApiClient {
   late final Dio _dio;
   late final Dio _refreshDio;
 
-  Completer<bool>? _refreshCompleter;
+  Completer<DioException?>? _refreshCompleter;
 
   DioApiClient({
     required this.appConfig,
@@ -161,15 +161,44 @@ class DioApiClient implements ApiClient {
       return handler.next(err);
     }
 
+    // Check if another request has already rotated the access token since this request failed
+    final currentStoredToken = await tokenStorage.getAccessToken();
+    final requestAuthHeader = err.requestOptions.headers['Authorization'] as String?;
+    final requestToken = requestAuthHeader != null && requestAuthHeader.startsWith('Bearer ')
+        ? requestAuthHeader.substring(7).trim()
+        : null;
+
+    if (currentStoredToken != null &&
+        currentStoredToken.isNotEmpty &&
+        requestToken != null &&
+        requestToken != currentStoredToken) {
+      // Stored token is newer than the one sent; retry immediately without extra refresh
+      final retryOptions = err.requestOptions;
+      retryOptions.extra['_isRetry'] = true;
+      retryOptions.headers['Authorization'] = 'Bearer $currentStoredToken';
+      if (retryOptions.data is FormData) {
+        retryOptions.data = (retryOptions.data as FormData).clone();
+      }
+      try {
+        final response = await _dio.fetch(retryOptions);
+        return handler.resolve(response);
+      } on DioException catch (retryErr) {
+        return handler.reject(retryErr);
+      }
+    }
+
     // Single-flight refresh lock: if a refresh is already ongoing, await its completion
     if (_refreshCompleter != null) {
-      final success = await _refreshCompleter!.future;
-      if (success) {
+      final refreshError = await _refreshCompleter!.future;
+      if (refreshError == null) {
         final newToken = await tokenStorage.getAccessToken();
         final retryOptions = err.requestOptions;
         retryOptions.extra['_isRetry'] = true;
         if (newToken != null && newToken.isNotEmpty) {
           retryOptions.headers['Authorization'] = 'Bearer $newToken';
+        }
+        if (retryOptions.data is FormData) {
+          retryOptions.data = (retryOptions.data as FormData).clone();
         }
         try {
           final response = await _dio.fetch(retryOptions);
@@ -178,21 +207,21 @@ class DioApiClient implements ApiClient {
           return handler.reject(retryErr);
         }
       } else {
-        return handler.next(err);
+        // Forward the exact refresh failure (e.g. network timeout) to queued callers
+        return handler.reject(refreshError);
       }
     }
 
     // First request triggering refresh
-    final completer = Completer<bool>();
+    final completer = Completer<DioException?>();
     _refreshCompleter = completer;
 
     try {
       final refreshToken = await tokenStorage.getRefreshToken();
       if (refreshToken == null || refreshToken.isEmpty) {
-        completer.complete(false);
+        completer.complete(err);
         _refreshCompleter = null;
-        await tokenStorage.clearTokens();
-        onSessionRevoked?.call();
+        // Do not call onSessionRevoked or clearTokens when refreshToken is absent
         return handler.next(err);
       }
 
@@ -219,12 +248,15 @@ class DioApiClient implements ApiClient {
           accessToken: newAccessToken,
           refreshToken: newRefreshToken,
         );
-        completer.complete(true);
+        completer.complete(null);
         _refreshCompleter = null;
 
         final retryOptions = err.requestOptions;
         retryOptions.extra['_isRetry'] = true;
         retryOptions.headers['Authorization'] = 'Bearer $newAccessToken';
+        if (retryOptions.data is FormData) {
+          retryOptions.data = (retryOptions.data as FormData).clone();
+        }
         try {
           final response = await _dio.fetch(retryOptions);
           return handler.resolve(response);
@@ -232,7 +264,7 @@ class DioApiClient implements ApiClient {
           return handler.reject(retryErr);
         }
       } else {
-        completer.complete(false);
+        completer.complete(err);
         _refreshCompleter = null;
         await tokenStorage.clearTokens();
         onSessionRevoked?.call();
@@ -242,20 +274,20 @@ class DioApiClient implements ApiClient {
       final refreshStatus = refreshErr.response?.statusCode;
       if (refreshStatus == 401 || refreshStatus == 403) {
         // Refresh token expired/revoked or device revoked
-        completer.complete(false);
+        completer.complete(refreshErr);
         _refreshCompleter = null;
         await tokenStorage.clearTokens();
         onSessionRevoked?.call();
         return handler.reject(refreshErr);
       } else {
         // Network timeout / connection error
-        completer.complete(false);
+        completer.complete(refreshErr);
         _refreshCompleter = null;
         // Do NOT call onSessionRevoked and do NOT clear tokens
         return handler.reject(refreshErr);
       }
     } catch (_) {
-      completer.complete(false);
+      completer.complete(err);
       _refreshCompleter = null;
       return handler.next(err);
     }

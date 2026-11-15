@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bobkasir/core/config/app_config.dart';
@@ -391,6 +392,213 @@ void main() {
       await client.delete('/api/test');
 
       expect(capturedMethods, ['GET', 'POST', 'PATCH', 'DELETE']);
+    });
+
+    test('Upload with FormData (uploadFile) retries cleanly after 401 refresh with cloned FormData', () async {
+      final tokenStore = InMemorySecureTokenStorage();
+      await tokenStore.saveTokens(
+        accessToken: 'old_upload_token',
+        refreshToken: 'valid_refresh_token',
+      );
+
+      final tempDir = Directory.systemTemp.createTempSync('bobkasir_upload_test_');
+      final tempFile = File('${tempDir.path}/sample.jpg')..writeAsStringSync('dummy image data');
+
+      int refreshCalls = 0;
+      int uploadCalls = 0;
+
+      final adapter = MockHttpAdapter((options) async {
+        final path = options.path;
+        final authHeader = options.headers['Authorization'] as String?;
+
+        if (path.endsWith('/api/auth/refresh')) {
+          refreshCalls++;
+          return jsonResponse({
+            'accessToken': 'new_upload_token',
+            'refreshToken': 'new_refresh_token',
+          }, 200);
+        }
+
+        if (path.endsWith('/api/uploads/image')) {
+          uploadCalls++;
+          if (authHeader == 'Bearer new_upload_token') {
+            return jsonResponse({'url': 'https://s3.example.com/sample.jpg'}, 200);
+          }
+          return jsonResponse({'code': 'INVALID_TOKEN', 'message': 'Token expired'}, 401);
+        }
+
+        return jsonResponse({'error': 'Not found'}, 404);
+      });
+
+      final client = ApiClient(
+        appConfig: appConfig,
+        tokenStorage: tokenStore,
+        httpClientAdapter: adapter,
+      );
+
+      final response = await client.uploadFile<Map<String, dynamic>>(
+        '/api/uploads/image',
+        filePath: tempFile.path,
+        fieldName: 'file',
+        extraData: {'storeId': 'store-1'},
+      );
+
+      expect(response.statusCode, 200);
+      expect(response.data!['url'], 'https://s3.example.com/sample.jpg');
+      expect(refreshCalls, 1);
+      expect(uploadCalls, 2);
+
+      try {
+        tempDir.deleteSync(recursive: true);
+      } catch (_) {
+        // Ignored on Windows if file handle release is deferred by GC
+      }
+    });
+
+    test('Concurrent requests both report isNetworkError: true when refresh fails with timeout', () async {
+      final tokenStore = InMemorySecureTokenStorage();
+      await tokenStore.saveTokens(
+        accessToken: 'expired_access',
+        refreshToken: 'valid_refresh',
+      );
+
+      bool revokedCalled = false;
+      int refreshCalls = 0;
+
+      final adapter = MockHttpAdapter((options) async {
+        final path = options.path;
+        if (path.endsWith('/api/auth/refresh')) {
+          refreshCalls++;
+          await Future.delayed(const Duration(milliseconds: 25));
+          throw DioException.connectionTimeout(
+            timeout: const Duration(seconds: 8),
+            requestOptions: options,
+          );
+        }
+        return jsonResponse({'code': 'INVALID_TOKEN', 'message': 'Token expired'}, 401);
+      });
+
+      final client = ApiClient(
+        appConfig: appConfig,
+        tokenStorage: tokenStore,
+        httpClientAdapter: adapter,
+        onSessionRevoked: () {
+          revokedCalled = true;
+        },
+      );
+
+      final future1 = client.get('/api/orders');
+      final future2 = client.get('/api/shifts');
+
+      AppApiException? err1;
+      AppApiException? err2;
+
+      try {
+        await future1;
+      } on AppApiException catch (e) {
+        err1 = e;
+      }
+
+      try {
+        await future2;
+      } on AppApiException catch (e) {
+        err2 = e;
+      }
+
+      expect(err1, isNotNull);
+      expect(err1!.isNetworkError, isTrue);
+      expect(err1.statusCode, 0);
+
+      expect(err2, isNotNull);
+      expect(err2!.isNetworkError, isTrue);
+      expect(err2.statusCode, 0);
+
+      expect(refreshCalls, 1);
+      expect(revokedCalled, isFalse);
+      expect(await tokenStore.getAccessToken(), 'expired_access');
+    });
+
+    test('onSessionRevoked is NOT called when refreshToken is absent/null on 401', () async {
+      final tokenStore = InMemorySecureTokenStorage();
+      await tokenStore.write(SessionSecureStore.keyAccessToken, 'some_token');
+      // Notice: refreshToken is null
+
+      bool revokedCalled = false;
+      final adapter = MockHttpAdapter((options) async {
+        return jsonResponse({'code': 'INVALID_TOKEN', 'message': 'Token expired'}, 401);
+      });
+
+      final client = ApiClient(
+        appConfig: appConfig,
+        tokenStorage: tokenStore,
+        httpClientAdapter: adapter,
+        onSessionRevoked: () {
+          revokedCalled = true;
+        },
+      );
+
+      try {
+        await client.get('/api/orders');
+        fail('Should throw');
+      } on AppApiException catch (e) {
+        expect(e.statusCode, 401);
+        expect(revokedCalled, isFalse);
+        expect(await tokenStore.getAccessToken(), 'some_token');
+      }
+    });
+
+    test('Late 401 request with older token retries with already-rotated token without extra refresh', () async {
+      final tokenStore = InMemorySecureTokenStorage();
+      // Token store already has the new rotated token!
+      await tokenStore.saveTokens(
+        accessToken: 'rotated_token_2',
+        refreshToken: 'refresh_token_2',
+      );
+
+      int refreshCalls = 0;
+      int requestCalls = 0;
+
+      final adapter = MockHttpAdapter((options) async {
+        final path = options.path;
+        final authHeader = options.headers['Authorization'] as String?;
+
+        if (path.endsWith('/api/auth/refresh')) {
+          refreshCalls++;
+          return jsonResponse({'accessToken': 'rotated_token_3', 'refreshToken': 'ref3'}, 200);
+        }
+
+        if (path.endsWith('/api/reports')) {
+          requestCalls++;
+          // First attempt carries the older token: return 401
+          if (authHeader == 'Bearer older_token_1') {
+            return jsonResponse({'code': 'INVALID_TOKEN'}, 401);
+          }
+          // Retry with rotated_token_2 succeeds
+          if (authHeader == 'Bearer rotated_token_2') {
+            return jsonResponse({'data': 'sales-report'}, 200);
+          }
+        }
+
+        return jsonResponse({'error': 'Not found'}, 404);
+      });
+
+      final client = ApiClient(
+        appConfig: appConfig,
+        tokenStorage: tokenStore,
+        httpClientAdapter: adapter,
+      );
+
+      // Explicitly send request with older_token_1 (simulating a late in-flight request)
+      final res = await client.get<Map<String, dynamic>>(
+        '/api/reports',
+        options: Options(headers: {'Authorization': 'Bearer older_token_1'}),
+      );
+
+      expect(res.statusCode, 200);
+      expect(res.data!['data'], 'sales-report');
+      // No extra refresh was triggered because rotated_token_2 was already available in store
+      expect(refreshCalls, 0);
+      expect(requestCalls, 2);
     });
   });
 
