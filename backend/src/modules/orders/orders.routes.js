@@ -21,6 +21,7 @@ const {
 } = require('./orders.service');
 
 const orderItemSchema = z.object({
+  id: z.string().min(1).optional(),
   productId: z.string().min(1),
   qty: z.number().positive(),
   unitPrice: z.number().int().min(0).optional(),
@@ -220,6 +221,7 @@ function createOrdersRouter({ prisma, cfg, fcm, io, clock = () => new Date(), au
             const lineCalc = addTotals.calculatedItems[i];
             const createdItem = await tx.orderItem.create({
               data: {
+                ...(snap.id ? { id: snap.id } : {}),
                 storeId: req.auth.storeId,
                 orderId: order.id,
                 productId: snap.product.id,

@@ -393,3 +393,164 @@ test('dashboard reports enforce role HPP privacy, same-hour daily comparison, an
     await ctx.close();
   }
 });
+
+test('sync push isolates per-mutation errors and returns needs_approval for cashier over-discount', async () => {
+  const ctx = await createTestContext();
+  try {
+    const { kasirToken, latte } = await seedReportContext(ctx);
+
+    const shiftId = '12121212-1212-4212-8212-121212121212';
+    const orderId1 = '23232323-2323-4323-8323-232323232323';
+    const orderId2 = '34343434-3434-4434-8434-343434343434';
+
+    const validShift = {
+      mutationId: 'mut-shift-iso-1',
+      entityType: 'shift',
+      entityId: shiftId,
+      action: 'create',
+      payload: {
+        openingCash: 50000
+      }
+    };
+
+    // Store default cashierMaxDiscountPct is 10%; cashier requests 50% discount without approvalToken
+    const kasirOverDiscountOrder = {
+      mutationId: 'mut-order-disc-1',
+      entityType: 'order',
+      entityId: orderId1,
+      action: 'create',
+      payload: {
+        id: orderId1,
+        receiptNumber: 'OFF-141126-D-0001',
+        orderType: 'take_away',
+        discountType: 'percent',
+        discountValue: 50,
+        items: [{ productId: latte.id, qty: 1 }],
+        payments: [{ method: 'cash', amount: 16500 }]
+      }
+    };
+
+    const validSecondOrder = {
+      mutationId: 'mut-order-valid-2',
+      entityType: 'order',
+      entityId: orderId2,
+      action: 'create',
+      payload: {
+        id: orderId2,
+        receiptNumber: 'OFF-141126-D-0002',
+        orderType: 'take_away',
+        items: [{ productId: latte.id, qty: 1 }],
+        payments: [{ method: 'cash', amount: 33000 }]
+      }
+    };
+
+    const batchRes = await ctx.request('POST', '/api/sync/push', {
+      token: kasirToken,
+      body: {
+        mutations: [validShift, kasirOverDiscountOrder, validSecondOrder]
+      }
+    });
+
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.json.results.length, 3);
+    assert.equal(batchRes.json.results[0].status, 'applied');
+    assert.equal(batchRes.json.results[1].status, 'needs_approval');
+    assert.equal(batchRes.json.results[1].code, 'SUPERVISOR_APPROVAL_REQUIRED');
+    assert.equal(batchRes.json.results[2].status, 'applied');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('sync push supports variant_group, product links, and client item UUID for immediate void', async () => {
+  const ctx = await createTestContext();
+  try {
+    const { ownerToken, cat } = await seedReportContext(ctx);
+
+    const clientGrpId = '45454545-4545-4545-8545-454545454545';
+    const clientOptId = '56565656-5656-4656-8656-565656565656';
+    const clientProdId = '67676767-6767-4767-8767-676767676767';
+    const clientOrderId = '78787878-7878-4878-8878-787878787878';
+    const clientItemId = '89898989-8989-4898-8898-898989898989';
+
+    const mutGrp = {
+      mutationId: 'mut-vg-1',
+      entityType: 'variant_group',
+      entityId: clientGrpId,
+      action: 'create',
+      payload: {
+        id: clientGrpId,
+        name: 'Topping Sync',
+        selectionType: 'multi',
+        options: [
+          {
+            id: clientOptId,
+            name: 'Puding',
+            extraPrice: 3000,
+            extraCostPrice: 1000
+          }
+        ]
+      }
+    };
+
+    const mutProd = {
+      mutationId: 'mut-prod-1',
+      entityType: 'product',
+      entityId: clientProdId,
+      action: 'create',
+      payload: {
+        id: clientProdId,
+        categoryId: cat.id,
+        name: 'Milk Tea',
+        sellPrice: 20000,
+        variantGroupIds: [clientGrpId]
+      }
+    };
+
+    const mutOrder = {
+      mutationId: 'mut-ord-1',
+      entityType: 'order',
+      entityId: clientOrderId,
+      action: 'create',
+      payload: {
+        id: clientOrderId,
+        orderType: 'dine_in',
+        saveAsOpenBill: true,
+        items: [
+          {
+            id: clientItemId,
+            productId: clientProdId,
+            qty: 1,
+            selectedOptionIds: [clientOptId]
+          }
+        ]
+      }
+    };
+
+    const pushRes = await ctx.request('POST', '/api/sync/push', {
+      token: ownerToken,
+      body: {
+        mutations: [mutGrp, mutProd, mutOrder]
+      }
+    });
+
+    assert.equal(pushRes.status, 200);
+    assert.equal(pushRes.json.results.length, 3);
+    assert.equal(pushRes.json.results[0].status, 'applied');
+    assert.equal(pushRes.json.results[1].status, 'applied');
+    assert.equal(pushRes.json.results[2].status, 'applied');
+
+    // Void the item immediately using clientItemId
+    const voidRes = await ctx.request('POST', `/api/orders/${clientOrderId}/items/${clientItemId}/void`, {
+      token: ownerToken,
+      body: { reason: 'Salah input' }
+    });
+
+    assert.equal(voidRes.status, 200);
+    assert.equal(voidRes.json.order.items[0].id, clientItemId);
+    assert.equal(voidRes.json.order.items[0].isVoided, true);
+  } finally {
+    await ctx.close();
+  }
+});
+

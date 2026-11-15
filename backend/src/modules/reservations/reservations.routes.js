@@ -41,6 +41,7 @@ function createReservationsRouter({ prisma, cfg, io, clock = () => new Date(), a
     writableMiddleware,
     validate(
       z.object({
+        id: z.string().min(1).optional(),
         customerName: z.string().trim().min(1).max(120),
         phone: z.string().trim().min(4).max(30),
         reservedAt: z.string().datetime(),
@@ -70,6 +71,7 @@ function createReservationsRouter({ prisma, cfg, io, clock = () => new Date(), a
 
         const created = await tx.reservation.create({
           data: {
+            ...(req.body.id ? { id: req.body.id } : {}),
             storeId: req.auth.storeId,
             customerName: req.body.customerName,
             phone: req.body.phone,
@@ -157,6 +159,7 @@ function createReservationsRouter({ prisma, cfg, io, clock = () => new Date(), a
         items: z
           .array(
             z.object({
+              id: z.string().min(1).optional(),
               productId: z.string().min(1),
               qty: z.number().positive(),
               unitPrice: z.number().int().min(0).optional(),

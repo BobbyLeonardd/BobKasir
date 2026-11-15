@@ -161,6 +161,7 @@ async function resolveItemSnapshot(tx, { storeId, inputItem }) {
     : Number(product.sellPrice);
 
   return {
+    id: inputItem.id || null,
     product,
     qty,
     unitPrice,
@@ -376,6 +377,7 @@ async function createOrderWithTx({ tx, storeId, user, deviceId, deviceCode, sett
     const calc = totals.calculatedItems[i];
     const createdItem = await tx.orderItem.create({
       data: {
+        ...(snap.id ? { id: snap.id } : {}),
         storeId,
         orderId: order.id,
         productId: snap.product.id,

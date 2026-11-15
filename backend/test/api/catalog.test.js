@@ -202,3 +202,70 @@ test('catalog CRUD enforces HPP privacy, unique SKU, decimal stock adjustments, 
     await ctx.close();
   }
 });
+
+test('variant options create and patch advance sync pull sequence with variant_group entityType', async () => {
+  const ctx = await createTestContext();
+  try {
+    const { ownerToken } = await seedStoreWithOwnerAndKasir(ctx);
+
+    const vgRes = await ctx.request('POST', '/api/variant-groups', {
+      token: ownerToken,
+      body: {
+        name: 'Level Gula',
+        selectionType: 'single',
+        options: [{ name: 'Normal', extraPrice: 0 }]
+      }
+    });
+    assert.equal(vgRes.status, 201);
+    const vg = vgRes.json.variantGroup;
+
+    const pull1 = await ctx.request('GET', '/api/sync/pull?sinceSeq=0', { token: ownerToken });
+    assert.equal(pull1.status, 200);
+    const seq1 = pull1.json.currentSeq;
+
+    const clientOptId = '90909090-9090-4090-8090-909090909090';
+    const optRes = await ctx.request('POST', `/api/variant-groups/${vg.id}/options`, {
+      token: ownerToken,
+      body: {
+        id: clientOptId,
+        name: 'Less Sugar',
+        extraPrice: 0,
+        extraCostPrice: 0
+      }
+    });
+    assert.equal(optRes.status, 201);
+    assert.equal(optRes.json.option.id, clientOptId);
+
+    const pull2 = await ctx.request('GET', `/api/sync/pull?sinceSeq=${seq1}`, { token: ownerToken });
+    assert.equal(pull2.status, 200);
+    assert.ok(pull2.json.changes.length >= 1);
+    const changeOptCreate = pull2.json.changes.find(
+      (c) => c.entityType === 'variant_group' && c.entityId === vg.id
+    );
+    assert.ok(changeOptCreate);
+    const seq2 = pull2.json.nextSeq;
+
+    const patchOptRes = await ctx.request(
+      'PATCH',
+      `/api/variant-groups/${vg.id}/options/${clientOptId}`,
+      {
+        token: ownerToken,
+        body: { name: 'Half Sugar' }
+      }
+    );
+    assert.equal(patchOptRes.status, 200);
+    assert.equal(patchOptRes.json.option.name, 'Half Sugar');
+
+    const pull3 = await ctx.request('GET', `/api/sync/pull?sinceSeq=${seq2}`, { token: ownerToken });
+    assert.equal(pull3.status, 200);
+    assert.ok(pull3.json.changes.length >= 1);
+    const changeOptPatch = pull3.json.changes.find(
+      (c) => c.entityType === 'variant_group' && c.entityId === vg.id
+    );
+    assert.ok(changeOptPatch);
+    assert.ok(changeOptPatch.payload.options.some((o) => o.name === 'Half Sugar'));
+  } finally {
+    await ctx.close();
+  }
+});
+

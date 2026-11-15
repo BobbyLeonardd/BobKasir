@@ -194,6 +194,7 @@ function createCategoriesRouter({ prisma, io, clock = () => new Date(), authMidd
 }
 
 const optionSchema = z.object({
+  id: z.string().min(1).optional(),
   name: z.string().trim().min(1).max(80),
   extraPrice: z.number().int().min(0).default(0),
   extraCostPrice: z.number().int().min(0).default(0),
@@ -223,6 +224,7 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
     requireRole('owner', 'manager'),
     validate(
       z.object({
+        id: z.string().min(1).optional(),
         name: z.string().trim().min(1).max(80),
         isRequired: z.boolean().default(false),
         selectionType: z.enum(['single', 'multi']).default('single'),
@@ -235,6 +237,7 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
       const group = await prisma.$transaction(async (tx) => {
         const created = await tx.variantGroup.create({
           data: {
+            ...(req.body.id ? { id: req.body.id } : {}),
             storeId: req.auth.storeId,
             name: req.body.name,
             isRequired: req.body.isRequired,
@@ -246,6 +249,7 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
           for (const opt of req.body.options) {
             await tx.variantOption.create({
               data: {
+                ...(opt.id ? { id: opt.id } : {}),
                 storeId: req.auth.storeId,
                 groupId: created.id,
                 name: opt.name,
@@ -283,6 +287,7 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
     requireRole('owner', 'manager'),
     validate(optionSchema),
     asyncHandler(async (req, res) => {
+      const now = clock();
       const group = await prisma.variantGroup.findFirst({
         where: { id: req.params.id, storeId: req.auth.storeId }
       });
@@ -290,12 +295,30 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
 
       const option = await prisma.variantOption.create({
         data: {
+          ...(req.body.id ? { id: req.body.id } : {}),
           storeId: req.auth.storeId,
           groupId: group.id,
           ...req.body,
           extraCostPrice: req.auth.role === 'owner' ? req.body.extraCostPrice : 0
         }
       });
+
+      const fullGroup = await prisma.variantGroup.findUnique({
+        where: { id: group.id },
+        include: { options: { orderBy: { sortOrder: 'asc' } } }
+      });
+
+      await appendSyncChange(prisma, {
+        storeId: req.auth.storeId,
+        entityType: 'variant_group',
+        entityId: fullGroup.id,
+        action: 'upsert',
+        payload: fullGroup,
+        deviceId: req.auth.deviceId,
+        now
+      });
+      if (io) io.to(`store:${req.auth.storeId}`).emit('catalog:updated', { type: 'variant_group', id: group.id });
+
       res.status(201).json({ option: formatVariantOption(option, req.auth.role) });
     })
   );
@@ -306,14 +329,35 @@ function createVariantGroupsRouter({ prisma, io, clock = () => new Date(), authM
     requireRole('owner', 'manager'),
     validate(optionSchema.partial()),
     asyncHandler(async (req, res) => {
+      const now = clock();
       const option = await prisma.variantOption.findFirst({
         where: { id: req.params.optionId, groupId: req.params.groupId, storeId: req.auth.storeId }
       });
       if (!option) throw new AppError(404, 'VARIANT_OPTION_NOT_FOUND', 'Opsi varian tidak ditemukan.');
 
       const data = { ...req.body };
+      delete data.id;
       if (req.auth.role !== 'owner') delete data.extraCostPrice;
       const updated = await prisma.variantOption.update({ where: { id: option.id }, data });
+
+      const fullGroup = await prisma.variantGroup.findUnique({
+        where: { id: req.params.groupId },
+        include: { options: { orderBy: { sortOrder: 'asc' } } }
+      });
+
+      if (fullGroup) {
+        await appendSyncChange(prisma, {
+          storeId: req.auth.storeId,
+          entityType: 'variant_group',
+          entityId: fullGroup.id,
+          action: 'upsert',
+          payload: fullGroup,
+          deviceId: req.auth.deviceId,
+          now
+        });
+        if (io) io.to(`store:${req.auth.storeId}`).emit('catalog:updated', { type: 'variant_group', id: fullGroup.id });
+      }
+
       res.status(200).json({ option: formatVariantOption(updated, req.auth.role) });
     })
   );
@@ -422,6 +466,7 @@ function createProductsRouter({ prisma, io, clock = () => new Date(), authMiddle
     requireRole('owner', 'manager'),
     validate(
       z.object({
+        id: z.string().min(1).optional(),
         categoryId: z.string().min(1),
         name: z.string().trim().min(1).max(160),
         sellPrice: z.number().int().min(0),
@@ -458,6 +503,7 @@ function createProductsRouter({ prisma, io, clock = () => new Date(), authMiddle
       const product = await prisma.$transaction(async (tx) => {
         const created = await tx.product.create({
           data: {
+            ...(req.body.id ? { id: req.body.id } : {}),
             storeId: req.auth.storeId,
             categoryId: req.body.categoryId,
             name: req.body.name,
@@ -724,5 +770,10 @@ function createProductsRouter({ prisma, io, clock = () => new Date(), authMiddle
 module.exports = {
   createCategoriesRouter,
   createVariantGroupsRouter,
-  createProductsRouter
+  createProductsRouter,
+  formatVariantGroup,
+  formatVariantOption,
+  formatProduct,
+  validateProductLinks,
+  PRODUCT_INCLUDE
 };

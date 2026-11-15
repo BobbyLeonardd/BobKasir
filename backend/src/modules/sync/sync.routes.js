@@ -10,6 +10,12 @@ const {
   notifyStoreSupervisors,
   ORDER_INCLUDE
 } = require('../orders/orders.service');
+const {
+  formatVariantGroup,
+  formatProduct,
+  validateProductLinks,
+  PRODUCT_INCLUDE
+} = require('../catalog/catalog.routes');
 
 const HPP_FIELDS = new Set(['costPrice', 'extraCostPrice', 'totalCostAmount', 'unitCostPrice', 'lineCostTotal']);
 
@@ -29,6 +35,7 @@ const syncOrderPayloadSchema = z.object({
   items: z
     .array(
       z.object({
+        id: z.string().min(1).optional(),
         productId: z.string().min(1),
         qty: z.number().positive(),
         unitPrice: z.number().int().min(0).optional(),
@@ -78,12 +85,35 @@ const syncProductPatchSchema = z.object({
   stockQty: z.number().min(0).optional(),
   status: z.enum(['available', 'out_of_stock', 'archived']).optional(),
   imageUrl: z.string().trim().max(500).nullable().optional(),
-  description: z.string().trim().max(500).nullable().optional()
+  description: z.string().trim().max(500).nullable().optional(),
+  variantGroupIds: z.array(z.string().min(1)).optional()
 });
 
 const syncProductCreateSchema = syncProductPatchSchema.extend({
   name: z.string().trim().min(1).max(160),
   sellPrice: z.number().int().min(0)
+});
+
+const syncVariantOptionSchema = z.object({
+  id: z.string().min(1).optional(),
+  name: z.string().trim().min(1).max(80),
+  extraPrice: z.number().int().min(0).default(0),
+  extraCostPrice: z.number().int().min(0).default(0),
+  isAvailable: z.boolean().default(true),
+  sortOrder: z.number().int().min(0).default(0)
+});
+
+const syncVariantGroupPatchSchema = z.object({
+  id: z.string().min(1).optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+  isRequired: z.boolean().optional(),
+  selectionType: z.enum(['single', 'multi']).optional(),
+  sortOrder: z.number().int().min(0).optional(),
+  options: z.array(syncVariantOptionSchema).optional()
+});
+
+const syncVariantGroupCreateSchema = syncVariantGroupPatchSchema.extend({
+  name: z.string().trim().min(1).max(80)
 });
 
 const syncCategoryPatchSchema = z.object({
@@ -168,7 +198,15 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
           .array(
             z.object({
               mutationId: z.string().min(1).max(120),
-              entityType: z.enum(['order', 'shift', 'product', 'category', 'store_settings', 'receipt_settings']),
+              entityType: z.enum([
+                'order',
+                'shift',
+                'product',
+                'category',
+                'store_settings',
+                'receipt_settings',
+                'variant_group'
+              ]),
               entityId: z.string().min(1),
               action: z.enum(['create', 'upsert', 'delete']),
               clientUpdatedAt: z.string().datetime().optional(),
@@ -208,7 +246,9 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
           continue;
         }
 
-        const outcome = await prisma.$transaction(async (tx) => {
+        let outcome;
+        try {
+          outcome = await prisma.$transaction(async (tx) => {
           if (mut.entityType === 'order') {
             if (mut.action !== 'create') {
               rejectUnsupportedMutation(mut);
@@ -372,16 +412,177 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
               }
             }
             if (req.auth.role !== 'owner') delete patch.costPrice;
+            const variantGroupIds = patch.variantGroupIds;
+            delete patch.variantGroupIds;
+
             const updatedProd = existingProd
               ? await tx.product.update({ where: { id: existingProd.id }, data: { ...patch, updatedAt: now } })
               : await tx.product.create({ data: { id: mut.entityId, storeId, ...patch } });
+
+            const prodId = updatedProd.id;
+            if (variantGroupIds !== undefined) {
+              const uniqueIds = Array.from(new Set(variantGroupIds));
+              if (uniqueIds.length > 0) {
+                const groups = await tx.variantGroup.findMany({
+                  where: { id: { in: uniqueIds }, storeId }
+                });
+                if (groups.length !== uniqueIds.length) {
+                  throw new AppError(400, 'INVALID_VARIANT_GROUP', 'Grup varian tidak valid untuk toko ini.');
+                }
+              }
+              await tx.productVariantGroup.deleteMany({ where: { productId: prodId } });
+              for (let i = 0; i < uniqueIds.length; i += 1) {
+                await tx.productVariantGroup.create({
+                  data: {
+                    storeId,
+                    productId: prodId,
+                    variantGroupId: uniqueIds[i],
+                    sortOrder: i
+                  }
+                });
+              }
+            }
+
+            const fullProd = await tx.product.findUnique({
+              where: { id: prodId },
+              include: PRODUCT_INCLUDE
+            });
+
             const sc = await appendSyncChange(tx, {
               storeId,
               mutationId: mut.mutationId,
               entityType: 'product',
-              entityId: updatedProd.id,
+              entityId: fullProd.id,
               action: mut.action,
-              payload: updatedProd,
+              payload: formatProduct(fullProd, 'owner'),
+              deviceId: req.auth.deviceId,
+              now
+            });
+            return { mutationId: mut.mutationId, status: 'applied', seq: sc.seq };
+          }
+
+          if (mut.entityType === 'variant_group') {
+            const existingGroup = await tx.variantGroup.findUnique({
+              where: { id: mut.entityId },
+              include: { options: true }
+            });
+            if (existingGroup && existingGroup.storeId !== storeId) {
+              return { mutationId: mut.mutationId, status: 'rejected', code: 'FORBIDDEN' };
+            }
+            if (mut.action === 'delete') {
+              if (!existingGroup) {
+                return { mutationId: mut.mutationId, status: 'not_found' };
+              }
+              await tx.variantGroup.delete({ where: { id: existingGroup.id } });
+              const sc = await appendSyncChange(tx, {
+                storeId,
+                mutationId: mut.mutationId,
+                entityType: 'variant_group',
+                entityId: existingGroup.id,
+                action: 'delete',
+                payload: { id: existingGroup.id },
+                deviceId: req.auth.deviceId,
+                now
+              });
+              return { mutationId: mut.mutationId, status: 'applied', seq: sc.seq };
+            }
+
+            if (existingGroup && mut.clientUpdatedAt && new Date(existingGroup.updatedAt) > mutDate) {
+              return { mutationId: mut.mutationId, status: 'conflict_ignored', serverUpdatedAt: existingGroup.updatedAt };
+            }
+
+            const patch = parseSyncPayload(
+              existingGroup ? syncVariantGroupPatchSchema : syncVariantGroupCreateSchema,
+              mut.payload
+            );
+
+            const groupData = {};
+            if (patch.name !== undefined) groupData.name = patch.name;
+            if (patch.isRequired !== undefined) groupData.isRequired = patch.isRequired;
+            if (patch.selectionType !== undefined) groupData.selectionType = patch.selectionType;
+            if (patch.sortOrder !== undefined) groupData.sortOrder = patch.sortOrder;
+
+            let savedGroup;
+            if (existingGroup) {
+              savedGroup = await tx.variantGroup.update({
+                where: { id: existingGroup.id },
+                data: { ...groupData, updatedAt: now }
+              });
+            } else {
+              savedGroup = await tx.variantGroup.create({
+                data: {
+                  id: mut.entityId,
+                  storeId,
+                  ...groupData
+                }
+              });
+            }
+
+            if (patch.options !== undefined) {
+              const incomingOptionIds = new Set(patch.options.filter((o) => o.id).map((o) => o.id));
+              const currentOptions = await tx.variantOption.findMany({ where: { groupId: savedGroup.id, storeId } });
+              for (const curr of currentOptions) {
+                if (!incomingOptionIds.has(curr.id)) {
+                  await tx.variantOption.delete({ where: { id: curr.id } });
+                }
+              }
+              for (const opt of patch.options) {
+                const optExtraCost = req.auth.role === 'owner' ? (opt.extraCostPrice ?? 0) : 0;
+                if (opt.id) {
+                  const existingOpt = currentOptions.find((o) => o.id === opt.id);
+                  if (existingOpt) {
+                    await tx.variantOption.update({
+                      where: { id: opt.id },
+                      data: {
+                        name: opt.name,
+                        extraPrice: opt.extraPrice ?? existingOpt.extraPrice,
+                        ...(req.auth.role === 'owner' && opt.extraCostPrice !== undefined ? { extraCostPrice: optExtraCost } : {}),
+                        isAvailable: opt.isAvailable ?? existingOpt.isAvailable,
+                        sortOrder: opt.sortOrder ?? existingOpt.sortOrder
+                      }
+                    });
+                  } else {
+                    await tx.variantOption.create({
+                      data: {
+                        id: opt.id,
+                        storeId,
+                        groupId: savedGroup.id,
+                        name: opt.name,
+                        extraPrice: opt.extraPrice ?? 0,
+                        extraCostPrice: optExtraCost,
+                        isAvailable: opt.isAvailable ?? true,
+                        sortOrder: opt.sortOrder ?? 0
+                      }
+                    });
+                  }
+                } else {
+                  await tx.variantOption.create({
+                    data: {
+                      storeId,
+                      groupId: savedGroup.id,
+                      name: opt.name,
+                      extraPrice: opt.extraPrice ?? 0,
+                      extraCostPrice: optExtraCost,
+                      isAvailable: opt.isAvailable ?? true,
+                      sortOrder: opt.sortOrder ?? 0
+                    }
+                  });
+                }
+              }
+            }
+
+            const fullGroup = await tx.variantGroup.findUnique({
+              where: { id: savedGroup.id },
+              include: { options: { orderBy: { sortOrder: 'asc' } } }
+            });
+
+            const sc = await appendSyncChange(tx, {
+              storeId,
+              mutationId: mut.mutationId,
+              entityType: 'variant_group',
+              entityId: fullGroup.id,
+              action: mut.action,
+              payload: formatVariantGroup(fullGroup, 'owner'),
               deviceId: req.auth.deviceId,
               now
             });
@@ -486,8 +687,25 @@ function createSyncRouter({ prisma, cfg, fcm, io, clock = () => new Date(), auth
 
           return rejectUnsupportedMutation(mut);
         });
+      } catch (err) {
+        if (err instanceof AppError) {
+          if (err.code === 'UNSUPPORTED_MUTATION') {
+            throw err;
+          }
+          outcome = {
+            mutationId: mut.mutationId,
+            status: err.code === 'SUPERVISOR_APPROVAL_REQUIRED' ? 'needs_approval' : 'error',
+            entityId: mut.entityId,
+            code: err.code,
+            message: err.message,
+            httpStatus: err.statusCode
+          };
+        } else {
+          throw err;
+        }
+      }
 
-        results.push(outcome);
+      results.push(outcome);
       }
 
       if (fcm && negativeStockAlerts.length > 0) {
