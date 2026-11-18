@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../../app.dart';
@@ -31,6 +32,7 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
   StreamSubscription<dynamic>? _socketSub;
   Duration _remaining = Duration.zero;
   bool _isPaid = false;
+  String? _statusNotice;
 
   @override
   void initState() {
@@ -41,7 +43,21 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
     _startTimer();
     _socketSub = ref.read(socketServiceProvider).events.listen((event) {
       if (event.event == 'subscription:updated' && mounted && !_isPaid) {
-        unawaited(_checkPaymentStatus());
+        final data = event.data;
+        final eventInvoice =
+            data is Map ? data['invoiceNumber']?.toString() : null;
+        if (eventInvoice != null && eventInvoice == _payment.invoiceNumber) {
+          _countdownTimer?.cancel();
+          setState(() {
+            _isPaid = true;
+            _statusNotice = null;
+          });
+          unawaited(
+            ref.read(subscriptionControllerProvider.notifier).refreshStatus(),
+          );
+        } else {
+          unawaited(_checkPaymentStatus());
+        }
       }
     });
   }
@@ -89,12 +105,33 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
   }
 
   Future<void> _checkPaymentStatus() async {
-    final info =
-        await ref.read(subscriptionControllerProvider.notifier).refreshStatus();
-    if (!mounted || info == null) return;
-    if (info.status == 'active' || info.isLocked == false && info.plan != 'trial') {
+    setState(() => _statusNotice = null);
+    final matched = await ref
+        .read(subscriptionControllerProvider.notifier)
+        .verifyInvoiceStatus(
+          paymentId: _payment.id,
+          invoiceNumber: _payment.invoiceNumber,
+        );
+    if (!mounted) return;
+    if (matched != null && matched.isPaid) {
       _countdownTimer?.cancel();
-      setState(() => _isPaid = true);
+      setState(() {
+        _payment = matched;
+        _isPaid = true;
+        _statusNotice = null;
+      });
+      return;
+    }
+    final errorMsg = ref.read(subscriptionControllerProvider).errorMessage;
+    if (errorMsg == null) {
+      setState(() {
+        if (matched != null) {
+          _payment = matched;
+        }
+        _isPaid = false;
+        _statusNotice =
+            'Pembayaran untuk invoice ini masih menunggu konfirmasi.';
+      });
     }
   }
 
@@ -106,6 +143,7 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
     setState(() {
       _payment = nextPayment;
       _isPaid = nextPayment.isPaid;
+      _statusNotice = null;
     });
     _syncRemaining();
     _startTimer();
@@ -117,12 +155,11 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
         Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
     final theme = Theme.of(context);
     final subUiState = ref.watch(subscriptionControllerProvider);
-    final guard = ref.watch(subscriptionGuardProvider);
     final settings = ref.watch(storeSettingsStreamProvider).asData?.value;
     final storeTimezone = settings?.timezone ?? 'Asia/Jakarta';
     final tzLabel = timezoneShortLabel(storeTimezone);
-    final isExpired = !_isPaid && _remaining <= Duration.zero;
-    final paidNow = _isPaid || (guard.isActive && !guard.isLocked && _payment.isPaid);
+    final paidNow = _isPaid || _payment.isPaid;
+    final isExpired = !paidNow && _remaining <= Duration.zero;
     final expiresLocal = toStoreLocalDate(_payment.expiresAt, storeTimezone);
 
     return Scaffold(
@@ -226,6 +263,8 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
                         onPressed: () {
                           if (Navigator.of(context).canPop()) {
                             Navigator.of(context).pop(true);
+                          } else {
+                            GoRouter.maybeOf(context)?.go(AppRoutes.subscription);
                           }
                         },
                         style: ElevatedButton.styleFrom(
@@ -313,6 +352,28 @@ class _QrisCheckoutScreenState extends ConsumerState<QrisCheckoutScreen> {
                           color: colors.muted,
                         ),
                       ),
+                      if (_statusNotice != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.surfaceAlt,
+                            borderRadius: BobKasirRadii.buttonRadius,
+                            border: Border.all(color: colors.warning),
+                          ),
+                          child: Text(
+                            _statusNotice!,
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.text,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
                       if (subUiState.errorMessage != null) ...[
                         const SizedBox(height: 12),
                         Text(

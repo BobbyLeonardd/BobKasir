@@ -40,13 +40,15 @@ class SubscriptionTrialBanner extends ConsumerWidget {
             children: [
               Icon(Icons.hourglass_bottom_rounded, size: 18, color: colors.accent),
               const SizedBox(width: 8),
-              Text(
-                'Uji Coba 7 Hari · Sisa ${guard.daysRemaining} hari',
-                style: BobKasirTextStyles.tabular(
-                  Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: colors.text,
-                        fontWeight: FontWeight.w600,
-                      ),
+              Flexible(
+                child: Text(
+                  'Uji Coba 7 Hari · Sisa ${guard.daysRemaining} hari',
+                  style: BobKasirTextStyles.tabular(
+                    Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colors.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
                 ),
               ),
             ],

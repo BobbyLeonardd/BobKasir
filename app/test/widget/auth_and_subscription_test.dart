@@ -23,7 +23,7 @@ import 'package:bobkasir/features/subscription/presentation/subscription_banners
 import 'package:bobkasir/features/subscription/presentation/subscription_screen.dart';
 import 'package:bobkasir/features/subscription/state/subscription_controller.dart';
 import 'package:dio/dio.dart';
-import 'package:drift/drift.dart' hide isNull, isNotNull;
+import 'package:drift/drift.dart' hide isNull, isNotNull, Column;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -803,6 +803,22 @@ void main() {
               },
               'subscriptionToken': activeToken,
             };
+        fakeApi.getHandlers['/api/subscriptions/payments'] = (_) => {
+              'payments': [
+                {
+                  'id': 'pay-qris-1',
+                  'storeId': 'store-1',
+                  'invoiceNumber': 'BOB-20261115-001',
+                  'plan': 'monthly',
+                  'amount': 150000,
+                  'status': 'paid',
+                  'qrisString': payment.qrisString,
+                  'expiresAt': payment.expiresAt.toIso8601String(),
+                  'paidAt': fakeNow.toIso8601String(),
+                  'createdAt': fakeNow.toIso8601String(),
+                },
+              ],
+            };
 
         await tester.pumpWidget(
           ProviderScope(
@@ -1023,6 +1039,865 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(await db.getPref('onboarding_seen_store-1'), equals('true'));
+      },
+    );
+
+    testWidgets(
+      '5. subscriptionGuardProvider fails closed in release mode when unverified/missing key/missing token, and enforces 72h offline limit via synthetic payload',
+      (tester) async {
+        const rawPubB64 = 'FqXHiuRBjiXWZsjmj8uXEoMOEKQ3EutWg5W+tZb3W88=';
+        const validSignedToken =
+            'eyJzdG9yZUlkIjoic3RvcmUtMTIzNDUiLCJwbGFuIjoidHJpYWwiLCJzdGF0dXMiOiJ0cmlhbCIsInRyaWFsU3RhcnRlZEF0IjoiMjAyNi0xMS0xNVQwMDowMDowMC4wMDBaIiwiZXhwaXJlc0F0IjoiMjAyNi0xMS0yMlQwMDowMDowMC4wMDBaIiwiZ3JhY2VFbmRzQXQiOiIyMDI2LTExLTI0VDAwOjAwOjAwLjAwMFoiLCJtYXhPZmZsaW5lRGF5cyI6MywiaXNzdWVkQXQiOiIyMDI2LTExLTE1VDA3OjAwOjAwLjAwMFoifQ.TbiphUfUvOTk2jLoaFkfHaRsSkcqxV-zBNPk68OYx_XmoNDB-XPovIAy7oscT0OSDI0vehgsutHio4s3H01aBw';
+        final nowUtc = DateTime.parse('2026-11-16T12:00:00.000Z');
+
+        LocalSession makeSession({
+          String? token,
+          String? lastOnlineIso,
+          String? expiresIso,
+          String? graceIso,
+        }) {
+          return LocalSession(
+            id: 'active',
+            activeStoreId: 'store-12345',
+            activeUserId: 'user-1',
+            activeDeviceId: 'dev-1',
+            activeUserRole: 'owner',
+            activeUserName: 'Budi',
+            activeStoreName: 'Kedai Test',
+            subscriptionToken: token,
+            subscriptionPlan: 'trial',
+            subscriptionStatus: 'trial',
+            trialEndsAtIso: expiresIso,
+            graceEndsAtIso: graceIso,
+            lastServerTimeIso: lastOnlineIso,
+            lastOnlineAtIso: lastOnlineIso,
+            lastObservedWallIso: lastOnlineIso,
+            lastSyncSeq: 1,
+            hppHydrated: true,
+            updatedAt: nowUtc,
+          );
+        }
+
+        // 5A. Release mode + valid signed token: fail-closed while async verification is pending,
+        // then unlocks once Ed25519 signature verification completes.
+        final cValid = ProviderContainer(
+          overrides: [
+            appConfigProvider.overrideWithValue(
+              const AppConfig(
+                apiBaseUrl: 'http://localhost:3000',
+                subscriptionPublicKeyB64: rawPubB64,
+                isReleaseMode: true,
+              ),
+            ),
+            activeSessionStreamProvider.overrideWithValue(
+              AsyncData(
+                makeSession(
+                  token: validSignedToken,
+                  lastOnlineIso: nowUtc.toIso8601String(),
+                  expiresIso: '2026-11-22T00:00:00.000Z',
+                  graceIso: '2026-11-24T00:00:00.000Z',
+                ),
+              ),
+            ),
+            subscriptionClockProvider.overrideWithValue(() => nowUtc),
+          ],
+        );
+        addTearDown(cValid.dispose);
+
+        final pendingGuard = cValid.read(subscriptionGuardProvider);
+        expect(
+          pendingGuard.isLocked,
+          isTrue,
+          reason: 'Must fail closed while Ed25519 verification is pending',
+        );
+
+        await tester.pump(const Duration(milliseconds: 50));
+        final verifiedGuard = cValid.read(subscriptionGuardProvider);
+        expect(verifiedGuard.isLocked, isFalse);
+        expect(verifiedGuard.status, equals('trial'));
+
+        // 5B. Release mode + empty public key -> ALWAYS fails closed even with a token.
+        final cNoKey = ProviderContainer(
+          overrides: [
+            appConfigProvider.overrideWithValue(
+              const AppConfig(
+                apiBaseUrl: 'http://localhost:3000',
+                subscriptionPublicKeyB64: '',
+                isReleaseMode: true,
+              ),
+            ),
+            activeSessionStreamProvider.overrideWithValue(
+              AsyncData(
+                makeSession(
+                  token: validSignedToken,
+                  lastOnlineIso: nowUtc.toIso8601String(),
+                  expiresIso: '2026-11-22T00:00:00.000Z',
+                  graceIso: '2026-11-24T00:00:00.000Z',
+                ),
+              ),
+            ),
+            subscriptionClockProvider.overrideWithValue(() => nowUtc),
+          ],
+        );
+        addTearDown(cNoKey.dispose);
+
+        expect(cNoKey.read(subscriptionGuardProvider).isLocked, isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(cNoKey.read(subscriptionGuardProvider).isLocked, isTrue);
+
+        // 5C. Release mode + missing token -> ALWAYS fails closed.
+        final cMissingToken = ProviderContainer(
+          overrides: [
+            appConfigProvider.overrideWithValue(
+              const AppConfig(
+                apiBaseUrl: 'http://localhost:3000',
+                subscriptionPublicKeyB64: rawPubB64,
+                isReleaseMode: true,
+              ),
+            ),
+            activeSessionStreamProvider.overrideWithValue(
+              AsyncData(
+                makeSession(
+                  token: null,
+                  lastOnlineIso: nowUtc.toIso8601String(),
+                  expiresIso: '2026-11-22T00:00:00.000Z',
+                  graceIso: '2026-11-24T00:00:00.000Z',
+                ),
+              ),
+            ),
+            subscriptionClockProvider.overrideWithValue(() => nowUtc),
+          ],
+        );
+        addTearDown(cMissingToken.dispose);
+
+        expect(cMissingToken.read(subscriptionGuardProvider).isLocked, isTrue);
+
+        // 5D. Debug mode + missing token + lastOnlineAt > 72h ago -> enforces 72h offline lock.
+        final staleOnline = nowUtc.subtract(const Duration(hours: 73));
+        final cStaleOffline = ProviderContainer(
+          overrides: [
+            appConfigProvider.overrideWithValue(
+              const AppConfig(
+                apiBaseUrl: 'http://localhost:3000',
+                subscriptionPublicKeyB64: '',
+                isReleaseMode: false,
+              ),
+            ),
+            activeSessionStreamProvider.overrideWithValue(
+              AsyncData(
+                makeSession(
+                  token: null,
+                  lastOnlineIso: staleOnline.toIso8601String(),
+                  expiresIso: '2026-11-22T00:00:00.000Z',
+                  graceIso: '2026-11-24T00:00:00.000Z',
+                ),
+              ),
+            ),
+            subscriptionClockProvider.overrideWithValue(() => nowUtc),
+          ],
+        );
+        addTearDown(cStaleOffline.dispose);
+
+        expect(cStaleOffline.read(subscriptionGuardProvider).isLocked, isTrue);
+      },
+    );
+
+    testWidgets(
+      '6. QrisCheckoutScreen renewal check does not mark pending invoice paid even when current subscription is already active',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 915));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final db = _createTestDb();
+        addTearDown(() => db.close());
+
+        final fakeApi = _FakeApiClient();
+        final fakeSocket = _FakeSocketService();
+        final nowUtc = DateTime.parse('2026-11-15T10:00:00Z');
+
+        final renewalPayment = SubscriptionPaymentRecord(
+          id: 'pay-renew-2',
+          storeId: 'store-1',
+          invoiceNumber: 'BOB-20261115-002',
+          plan: 'monthly',
+          amount: 150000,
+          status: 'pending',
+          qrisString:
+              '00020101021226680016ID.CO.DOKU.WWW01189360089900000000010303UMI52045812530336054061500005802ID5908BobKasir6007Jakarta6304ABCD',
+          expiresAt: nowUtc.add(const Duration(minutes: 10)),
+          createdAt: nowUtc,
+        );
+
+        final activeToken = _encodeDebugSubscriptionToken(
+          storeId: 'store-1',
+          plan: 'monthly',
+          status: 'active',
+          expiresAtUtc: nowUtc.add(const Duration(days: 10)),
+          graceEndsAtUtc: nowUtc.add(const Duration(days: 12)),
+        );
+
+        // Current subscription is ALREADY active before renewal payment is settled.
+        fakeApi.getHandlers['/api/subscriptions/current'] = (_) => {
+              'subscription': {
+                'plan': 'monthly',
+                'status': 'active',
+                'expiresAt': nowUtc.add(const Duration(days: 10)).toIso8601String(),
+                'graceEndsAt': nowUtc.add(const Duration(days: 12)).toIso8601String(),
+                'daysRemaining': 10,
+                'isGrace': false,
+                'isLocked': false,
+              },
+              'subscriptionToken': activeToken,
+            };
+
+        var targetPaid = false;
+        fakeApi.getHandlers['/api/subscriptions/payments'] = (_) => {
+              'payments': [
+                {
+                  'id': 'pay-old-1',
+                  'storeId': 'store-1',
+                  'invoiceNumber': 'BOB-20261015-001',
+                  'plan': 'monthly',
+                  'amount': 150000,
+                  'status': 'paid',
+                  'qrisString': 'old-qr',
+                  'expiresAt': nowUtc.subtract(const Duration(days: 30)).toIso8601String(),
+                  'paidAt': nowUtc.subtract(const Duration(days: 30)).toIso8601String(),
+                  'createdAt': nowUtc.subtract(const Duration(days: 30)).toIso8601String(),
+                },
+                {
+                  'id': 'pay-renew-2',
+                  'storeId': 'store-1',
+                  'invoiceNumber': 'BOB-20261115-002',
+                  'plan': 'monthly',
+                  'amount': 150000,
+                  'status': targetPaid ? 'paid' : 'pending',
+                  'qrisString': renewalPayment.qrisString,
+                  'expiresAt': renewalPayment.expiresAt.toIso8601String(),
+                  if (targetPaid) 'paidAt': nowUtc.toIso8601String(),
+                  'createdAt': nowUtc.toIso8601String(),
+                },
+              ],
+            };
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              sessionSecureStoreProvider
+                  .overrideWithValue(InMemorySecureTokenStorage()),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              subscriptionClockProvider.overrideWithValue(() => nowUtc),
+            ],
+            child: MaterialApp(
+              theme: BobKasirTheme.light(),
+              home: QrisCheckoutScreen(payment: renewalPayment),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.ensureVisible(
+          find.byKey(const Key('qris_check_status_btn')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('qris_check_status_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.textContaining('Pembayaran Berhasil'), findsNothing);
+        expect(
+          find.textContaining('Pembayaran untuk invoice ini masih menunggu konfirmasi.'),
+          findsOneWidget,
+        );
+
+        // Emit socket event for a different invoice while pay-renew-2 is still pending.
+        fakeSocket.emitEvent('subscription:updated', {
+          'invoiceNumber': 'BOB-OTHER-999',
+        });
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('Pembayaran Berhasil'), findsNothing);
+
+        // Once the server marks BOB-20261115-002 paid, checking status shows Pembayaran Berhasil.
+        targetPaid = true;
+        await tester.tap(find.byKey(const Key('qris_check_status_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.textContaining('Pembayaran Berhasil'), findsOneWidget);
+
+        // Socket.IO event matching the exact invoiceNumber marks paid directly.
+        final socketInvoice = SubscriptionPaymentRecord(
+          id: 'pay-renew-3',
+          storeId: 'store-1',
+          invoiceNumber: 'BOB-20261115-003',
+          plan: 'weekly',
+          amount: 45000,
+          status: 'pending',
+          qrisString: renewalPayment.qrisString,
+          expiresAt: renewalPayment.expiresAt,
+          createdAt: nowUtc,
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            key: const Key('qris_socket_exact_scope'),
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              sessionSecureStoreProvider
+                  .overrideWithValue(InMemorySecureTokenStorage()),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              subscriptionClockProvider.overrideWithValue(() => nowUtc),
+            ],
+            child: MaterialApp(
+              theme: BobKasirTheme.light(),
+              home: QrisCheckoutScreen(payment: socketInvoice),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.textContaining('Pembayaran Berhasil'), findsNothing);
+
+        fakeSocket.emitEvent('subscription:updated', {
+          'invoiceNumber': 'BOB-20261115-003',
+        });
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('Pembayaran Berhasil'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '7. fetchOfflinePinDirectory prunes revoked staff, SwitchCashierModal refreshes cached list, switchCashierPin to owner hydrates orders & shifts, and login to new store clears stale tenant data',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final db = _createTestDb();
+        addTearDown(() => db.close());
+
+        final tokenStorage = InMemorySecureTokenStorage();
+        final fakeApi = _FakeApiClient();
+        final fakeSocket = _FakeSocketService();
+        final nowUtc = DateTime.parse('2026-11-15T10:00:00Z');
+        final validToken = _encodeDebugSubscriptionToken(
+          storeId: 'store-1',
+          plan: 'monthly',
+          status: 'active',
+          expiresAtUtc: DateTime.parse('2026-11-30T00:00:00Z'),
+          graceEndsAtUtc: DateTime.parse('2026-12-02T00:00:00Z'),
+        );
+
+        await db.upsertSession(
+          LocalSessionsCompanion.insert(
+            id: const Value('active'),
+            activeStoreId: const Value('store-1'),
+            activeUserId: const Value('user-kasir-1'),
+            activeDeviceId: const Value('dev-1'),
+            activeUserRole: const Value('kasir'),
+            activeUserName: const Value('Rina Kasir'),
+            activeStoreName: const Value('Kedai Terakota'),
+            subscriptionToken: Value(validToken),
+            subscriptionPlan: const Value('monthly'),
+            subscriptionStatus: const Value('active'),
+            lastServerTimeIso: Value(nowUtc.toIso8601String()),
+            lastOnlineAtIso: Value(nowUtc.toIso8601String()),
+            lastObservedWallIso: Value(nowUtc.toIso8601String()),
+            lastSyncSeq: const Value(12),
+            hppHydrated: const Value(false),
+          ),
+        );
+
+        await db.into(db.staffDirectory).insert(
+          StaffDirectoryCompanion.insert(
+            id: 'user-kasir-1',
+            storeId: 'store-1',
+            name: 'Rina Kasir',
+            role: 'kasir',
+            status: const Value('active'),
+          ),
+        );
+        await db.into(db.staffDirectory).insert(
+          StaffDirectoryCompanion.insert(
+            id: 'user-revoked-9',
+            storeId: 'store-1',
+            name: 'Staf Dicabut',
+            role: 'kasir',
+            status: const Value('active'),
+          ),
+        );
+
+        fakeApi.getHandlers['/api/auth/offline-pin-directory'] = (_) => {
+              'users': [
+                {
+                  'userId': 'user-kasir-1',
+                  'name': 'Rina Kasir',
+                  'role': 'kasir',
+                },
+                {
+                  'userId': 'user-owner-1',
+                  'name': 'Budi Owner',
+                  'role': 'owner',
+                },
+              ],
+            };
+
+        fakeApi.postHandlers['/api/auth/switch-pin'] = (_) => {
+              'user': {
+                'id': 'user-owner-1',
+                'storeId': 'store-1',
+                'name': 'Budi Owner',
+                'email': 'budi@kedai.id',
+                'role': 'owner',
+                'status': 'active',
+              },
+              'store': {
+                'id': 'store-1',
+                'name': 'Kedai Terakota',
+                'status': 'active',
+              },
+              'device': {
+                'id': 'dev-1',
+                'storeId': 'store-1',
+                'userId': 'user-owner-1',
+              },
+              'accessToken': 'owner-access-2',
+              'refreshToken': 'owner-refresh-2',
+              'subscription': {
+                'plan': 'monthly',
+                'status': 'active',
+                'expiresAt': '2026-11-30T00:00:00.000Z',
+                'graceEndsAt': '2026-12-02T00:00:00.000Z',
+              },
+              'subscriptionToken': validToken,
+            };
+
+        fakeApi.getHandlers['/api/sync/pull'] = (_) => {
+              'fullSync': true,
+              'currentSeq': 50,
+              'nextSeq': 50,
+              'hasMore': false,
+              'subscriptionToken': validToken,
+              'changes': [],
+            };
+
+        fakeApi.getHandlers['/api/orders'] = (_) => {
+              'orders': [
+                {
+                  'id': 'ord-hist-1',
+                  'storeId': 'store-1',
+                  'cashierId': 'user-kasir-1',
+                  'receiptNumber': 'INV-HIST-1',
+                  'status': 'completed',
+                  'subtotal': 30000,
+                  'totalAmount': 30000,
+                  'paidAmount': 30000,
+                  'totalCostAmount': 15000,
+                  'createdAt': nowUtc.toIso8601String(),
+                  'updatedAt': nowUtc.toIso8601String(),
+                  'items': [],
+                  'payments': [],
+                },
+              ],
+            };
+
+        fakeApi.getHandlers['/api/shifts'] = (_) => {
+              'shifts': [
+                {
+                  'id': 'shift-closed-1',
+                  'storeId': 'store-1',
+                  'userId': 'user-kasir-1',
+                  'deviceId': 'dev-1',
+                  'openingCash': 100000,
+                  'countedCash': 130000,
+                  'expectedCash': 130000,
+                  'cashDifference': 0,
+                  'status': 'closed',
+                  'openedAt': nowUtc.subtract(const Duration(hours: 8)).toIso8601String(),
+                  'closedAt': nowUtc.subtract(const Duration(hours: 1)).toIso8601String(),
+                },
+              ],
+            };
+
+        final syncEngine = SyncEngine(
+          db: db,
+          apiClient: fakeApi,
+          clock: () => nowUtc,
+        );
+        addTearDown(syncEngine.dispose);
+
+        final repo = AuthRepository(
+          apiClient: fakeApi,
+          db: db,
+          tokenStorage: tokenStorage,
+          deviceInfoPort: _FakeDeviceInfoPort(),
+          authGooglePort: _FakeAuthGooglePort(
+            available: false,
+            signInResult: const GoogleSignInResult.unavailable(
+              reason: 'Google Sign-In unavailable',
+            ),
+          ),
+          socketService: fakeSocket,
+          syncEngine: syncEngine,
+          appConfig: const AppConfig(
+            apiBaseUrl: 'http://localhost:3000',
+            subscriptionPublicKeyB64: '',
+            isReleaseMode: false,
+          ),
+          clock: () => nowUtc,
+        );
+
+        // 7A. fetchOfflinePinDirectory removes stale revoked staff from SQLite,
+        // and SwitchCashierModal refreshes cached staff when mounted while online.
+        await repo.fetchOfflinePinDirectory();
+        final staffRows = await db.select(db.staffDirectory).get();
+        expect(staffRows.any((s) => s.id == 'user-revoked-9'), isFalse);
+        expect(staffRows.any((s) => s.id == 'user-owner-1'), isTrue);
+
+        // Re-insert a stale entry and verify SwitchCashierModal auto-refreshes when mounted.
+        await db.into(db.staffDirectory).insert(
+          StaffDirectoryCompanion.insert(
+            id: 'user-stale-cached',
+            storeId: 'store-1',
+            name: 'Staf Cache Lama',
+            role: 'kasir',
+            status: const Value('active'),
+          ),
+        );
+        final modalSyncEngine = SyncEngine(
+          db: db,
+          apiClient: fakeApi,
+          clock: () => nowUtc,
+        );
+        addTearDown(modalSyncEngine.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            key: const Key('switch_modal_refresh_scope'),
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              sessionSecureStoreProvider.overrideWithValue(tokenStorage),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              syncEngineProvider.overrideWithValue(modalSyncEngine),
+              connectivityStatusProvider.overrideWith((ref) => true),
+              authClockProvider.overrideWithValue(() => nowUtc),
+            ],
+            child: BobKasirApp(
+              key: UniqueKey(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Check AuthController.checkOnlineForSwitch returns true when connectivityStatus is true
+        // and plugin is unavailable in tests.
+        final modalContainer = ProviderScope.containerOf(
+          tester.element(find.byKey(const Key('shell_switch_cashier_btn'))),
+        );
+        expect(
+          await modalContainer
+              .read(authControllerProvider.notifier)
+              .checkOnlineForSwitch(),
+          isTrue,
+        );
+
+        await tester.tap(find.byKey(const Key('shell_switch_cashier_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('switch_staff_item_user-owner-1')), findsOneWidget);
+        expect(find.byKey(const Key('switch_staff_item_user-stale-cached')), findsNothing);
+        await tester.tap(find.text('Batal'));
+        await tester.pumpAndSettle();
+
+        // When connectivityStatusProvider is true but connectivityProbeProvider returns
+        // false, SwitchCashierModal must show "Perlu Koneksi Internet".
+        await tester.pumpWidget(
+          ProviderScope(
+            key: const Key('switch_modal_probe_offline_scope'),
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              sessionSecureStoreProvider.overrideWithValue(tokenStorage),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              syncEngineProvider.overrideWithValue(modalSyncEngine),
+              connectivityStatusProvider.overrideWith((ref) => true),
+              connectivityProbeProvider.overrideWithValue(() async => false),
+              authClockProvider.overrideWithValue(() => nowUtc),
+            ],
+            child: BobKasirApp(
+              key: UniqueKey(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('shell_switch_cashier_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('Perlu Koneksi Internet'), findsOneWidget);
+        await tester.tap(find.text('Tutup'));
+        await tester.pumpAndSettle();
+
+        // Empty server directory list clears all staffDirectory rows for the store.
+        fakeApi.getHandlers['/api/auth/offline-pin-directory'] = (_) => {
+              'users': <dynamic>[],
+            };
+        await repo.fetchOfflinePinDirectory();
+        expect(await db.select(db.staffDirectory).get(), isEmpty);
+
+        // 7B. switchCashierPin escalation to owner runs fullHistory hydration (orders + shifts).
+        await repo.switchCashierPin(
+          targetUserId: 'user-owner-1',
+          pin: '123456',
+          isOnline: true,
+        );
+        expect(fakeApi.calls.any((c) => c.path == '/api/orders'), isTrue);
+        expect(fakeApi.calls.any((c) => c.path == '/api/shifts'), isTrue);
+
+        final ordersInDb = await db.select(db.orders).get();
+        expect(ordersInDb.any((o) => o.id == 'ord-hist-1' && o.totalCostAmount == 15000), isTrue);
+        final shiftsInDb = await db.select(db.shifts).get();
+        expect(shiftsInDb.any((s) => s.id == 'shift-closed-1'), isTrue);
+
+        // 7C. Logging into a different store clears stale store-1 tables before persisting store-2.
+        await db.into(db.products).insert(
+          ProductsCompanion.insert(
+            id: 'prod-store-1',
+            storeId: 'store-1',
+            name: 'Kopi Tubruk Store 1',
+            sellPrice: 12000,
+            createdAt: nowUtc,
+            updatedAt: nowUtc,
+          ),
+        );
+        fakeApi.postHandlers['/api/auth/login'] = (_) => {
+              'user': {
+                'id': 'user-store-2',
+                'storeId': 'store-2',
+                'name': 'Pemilik Dua',
+                'email': 'dua@toko.id',
+                'role': 'owner',
+                'status': 'active',
+              },
+              'store': {
+                'id': 'store-2',
+                'name': 'Toko Cabang Dua',
+                'status': 'active',
+              },
+              'device': {
+                'id': 'dev-2',
+                'storeId': 'store-2',
+                'userId': 'user-store-2',
+              },
+              'accessToken': 'store2-access',
+              'refreshToken': 'store2-refresh',
+              'subscription': {
+                'plan': 'trial',
+                'status': 'trial',
+                'expiresAt': '2026-11-22T00:00:00.000Z',
+                'graceEndsAt': '2026-11-24T00:00:00.000Z',
+              },
+              'subscriptionToken': _encodeDebugSubscriptionToken(
+                storeId: 'store-2',
+                plan: 'trial',
+                status: 'trial',
+                expiresAtUtc: DateTime.parse('2026-11-22T00:00:00Z'),
+                graceEndsAtUtc: DateTime.parse('2026-11-24T00:00:00Z'),
+              ),
+            };
+        fakeApi.getHandlers['/api/orders'] = (_) => {'orders': []};
+        fakeApi.getHandlers['/api/shifts'] = (_) => {'shifts': []};
+
+        await repo.login(email: 'dua@toko.id', password: 'Password123');
+        final productsAfterSwitch = await db.select(db.products).get();
+        expect(productsAfterSwitch, isEmpty);
+        final ordersAfterSwitch = await db.select(db.orders).get();
+        expect(ordersAfterSwitch, isEmpty);
+        final sessionAfterSwitch =
+            await (db.select(db.localSessions)..limit(1)).getSingleOrNull();
+        expect(sessionAfterSwitch?.activeStoreId, equals('store-2'));
+      },
+    );
+
+    testWidgets(
+      '8. QrisCheckoutScreen Selesai navigates to /subscription via GoRouter when pushed as AppRoutes.subscriptionQris, and SubscriptionTrialBanner wraps cleanly at 320dp and 1.3x scale',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 915));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final db = _createTestDb();
+        addTearDown(() => db.close());
+
+        final fakeApi = _FakeApiClient();
+        final fakeSocket = _FakeSocketService();
+        final nowUtc = DateTime.parse('2026-11-15T10:00:00Z');
+        final trialToken = _encodeDebugSubscriptionToken(
+          storeId: 'store-1',
+          plan: 'trial',
+          status: 'trial',
+          expiresAtUtc: nowUtc.add(const Duration(days: 5)),
+          graceEndsAtUtc: nowUtc.add(const Duration(days: 7)),
+        );
+
+        await db.upsertSession(
+          LocalSessionsCompanion.insert(
+            id: const Value('active'),
+            activeStoreId: const Value('store-1'),
+            activeUserId: const Value('user-owner-1'),
+            activeDeviceId: const Value('dev-1'),
+            activeUserRole: const Value('owner'),
+            activeUserName: const Value('Budi'),
+            activeStoreName: const Value('Kedai Kopi'),
+            subscriptionToken: Value(trialToken),
+            subscriptionPlan: const Value('trial'),
+            subscriptionStatus: const Value('trial'),
+            trialEndsAtIso: Value(nowUtc.add(const Duration(days: 5)).toIso8601String()),
+            graceEndsAtIso: Value(nowUtc.add(const Duration(days: 7)).toIso8601String()),
+            lastServerTimeIso: Value(nowUtc.toIso8601String()),
+            lastOnlineAtIso: Value(nowUtc.toIso8601String()),
+            lastObservedWallIso: Value(nowUtc.toIso8601String()),
+          ),
+        );
+        final seededSession =
+            await (db.select(db.localSessions)..limit(1)).getSingle();
+
+        final paidPayment = SubscriptionPaymentRecord(
+          id: 'pay-paid-router-1',
+          storeId: 'store-1',
+          invoiceNumber: 'BOB-20261115-900',
+          plan: 'monthly',
+          amount: 150000,
+          status: 'paid',
+          qrisString: '000201',
+          expiresAt: nowUtc.add(const Duration(minutes: 10)),
+          paidAt: nowUtc,
+          createdAt: nowUtc,
+        );
+
+        final syncEngine = SyncEngine(
+          db: db,
+          apiClient: fakeApi,
+          clock: () => nowUtc,
+        );
+        addTearDown(syncEngine.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              activeSessionStreamProvider
+                  .overrideWithValue(AsyncData(seededSession)),
+              sessionSecureStoreProvider
+                  .overrideWithValue(InMemorySecureTokenStorage()),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              syncEngineProvider.overrideWithValue(syncEngine),
+              subscriptionClockProvider.overrideWithValue(() => nowUtc),
+              initialRouteLocationProvider.overrideWithValue(AppRoutes.subscription),
+            ],
+            child: const BobKasirApp(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final container = ProviderScope.containerOf(
+          tester.element(find.byKey(const Key('page_subscription'))),
+        );
+        container
+            .read(routerProvider)
+            .go(AppRoutes.subscriptionQris, extra: paidPayment);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('page_qris_checkout')), findsOneWidget);
+        expect(find.text('Selesai'), findsOneWidget);
+
+        await tester.tap(find.text('Selesai'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('page_subscription')), findsOneWidget);
+
+        // 8B. SubscriptionTrialBanner must not overflow at 320dp + 1.3x text scale.
+        await tester.binding.setSurfaceSize(const Size(320, 640));
+        await tester.pumpWidget(
+          ProviderScope(
+            key: const Key('trial_banner_320_scope'),
+            overrides: [
+              appConfigProvider.overrideWithValue(
+                const AppConfig(
+                  apiBaseUrl: 'http://localhost:3000',
+                  subscriptionPublicKeyB64: '',
+                  isReleaseMode: false,
+                ),
+              ),
+              appDatabaseProvider.overrideWithValue(db),
+              activeSessionStreamProvider
+                  .overrideWithValue(AsyncData(seededSession)),
+              sessionSecureStoreProvider
+                  .overrideWithValue(InMemorySecureTokenStorage()),
+              apiClientProvider.overrideWithValue(fakeApi),
+              socketServiceProvider.overrideWithValue(fakeSocket),
+              deviceInfoPortProvider.overrideWithValue(_FakeDeviceInfoPort()),
+              subscriptionClockProvider.overrideWithValue(() => nowUtc),
+            ],
+            child: MaterialApp(
+              theme: BobKasirTheme.light(),
+              home: MediaQuery.withClampedTextScaling(
+                minScaleFactor: 1.3,
+                maxScaleFactor: 1.3,
+                child: const Scaffold(
+                  body: Column(
+                    children: [
+                      SubscriptionTrialBanner(),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const Key('banner_subscription_trial')), findsOneWidget);
       },
     );
   });

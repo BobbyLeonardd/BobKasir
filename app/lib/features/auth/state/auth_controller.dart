@@ -1,4 +1,9 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app.dart';
@@ -9,6 +14,32 @@ import '../data/auth_repository.dart';
 /// Reactive online status consumed by Auth and Switch Cashier guards.
 final connectivityStatusProvider = Provider<bool>((ref) {
   return ref.watch(syncStatusProvider).connectivity;
+});
+
+/// Active network probe used by [AuthController.checkOnlineForSwitch].
+final connectivityProbeProvider = Provider<Future<bool> Function()>((ref) {
+  if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+    return () async => true;
+  }
+  return () async {
+    try {
+      final results = await Connectivity()
+          .checkConnectivity()
+          .timeout(const Duration(milliseconds: 500));
+      if (results.isEmpty) return false;
+      return !results.every((r) => r == ConnectivityResult.none);
+    } on TimeoutException {
+      return true;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return true;
+    } on UnimplementedError {
+      return true;
+    } on UnsupportedError {
+      return true;
+    }
+  };
 });
 
 /// Reactive list of local staff directory entries for PIN cashier switch.
@@ -246,6 +277,13 @@ class AuthController extends Notifier<AuthActionState> {
   }
 
   Future<bool> hasOpenShiftOnDevice() => _repo.hasOpenShiftOnDevice();
+
+  Future<bool> checkOnlineForSwitch() async {
+    if (!ref.read(connectivityStatusProvider)) {
+      return false;
+    }
+    return await ref.read(connectivityProbeProvider)();
+  }
 
   Future<List<StaffPinMember>> fetchStaffPinDirectory() =>
       _repo.fetchOfflinePinDirectory();

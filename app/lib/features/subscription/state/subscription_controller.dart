@@ -44,6 +44,7 @@ class SubscriptionGuardState {
 final subscriptionGuardProvider = Provider<SubscriptionGuardState>((ref) {
   final session = ref.watch(activeSessionStreamProvider).asData?.value;
   final clock = ref.watch(subscriptionClockProvider);
+  final config = ref.watch(appConfigProvider);
   final signatureOverrides = ref.watch(subscriptionSignatureCacheProvider);
 
   if (session == null) {
@@ -56,10 +57,20 @@ final subscriptionGuardProvider = Provider<SubscriptionGuardState>((ref) {
 
   final nowUtc = clock().toUtc();
   final rawToken = session.subscriptionToken;
+  final hasRawToken = rawToken != null && rawToken.trim().isNotEmpty;
   final statusFromSession = (session.subscriptionStatus ?? 'trial').toLowerCase();
   final planFromSession = (session.subscriptionPlan ?? 'trial').toLowerCase();
+  final sessionExpiresAt = _parseDate(session.currentPeriodEndsAtIso) ??
+      _parseDate(session.trialEndsAtIso);
+  final sessionGraceEndsAt = _parseDate(session.graceEndsAtIso);
+  final hasPublicKey = config.subscriptionPublicKeyB64.trim().isNotEmpty;
 
-  if (rawToken == null || rawToken.trim().isEmpty) {
+  if (!hasRawToken &&
+      !config.isReleaseMode &&
+      !hasPublicKey &&
+      sessionExpiresAt == null &&
+      sessionGraceEndsAt == null &&
+      session.lastOnlineAtIso == null) {
     final isLocked = statusFromSession == 'locked';
     final isGrace = !isLocked && statusFromSession == 'grace';
     return SubscriptionGuardState(
@@ -68,22 +79,41 @@ final subscriptionGuardProvider = Provider<SubscriptionGuardState>((ref) {
       isTrial: planFromSession == 'trial' && !isLocked,
       isGrace: isGrace,
       isLocked: isLocked,
-      daysRemaining: _calcDaysRemaining(
-        nowUtc,
-        _parseDate(session.currentPeriodEndsAtIso) ??
-            _parseDate(session.trialEndsAtIso),
-      ),
-      expiresAtUtc: _parseDate(session.currentPeriodEndsAtIso) ??
-          _parseDate(session.trialEndsAtIso),
-      graceEndsAtUtc: _parseDate(session.graceEndsAtIso),
+      daysRemaining: 0,
+      expiresAtUtc: null,
+      graceEndsAtUtc: null,
       lockReason: isLocked
           ? 'Masa aktif langganan telah berakhir. Silakan perpanjang paket.'
           : null,
     );
   }
 
-  final payload = _decodePayloadUnsafe(rawToken);
-  final sigValid = signatureOverrides[rawToken] ?? (payload != null);
+  final SubscriptionTokenPayload? payload;
+  final bool sigValid;
+  if (!hasRawToken) {
+    if (config.isReleaseMode) {
+      payload = null;
+      sigValid = false;
+    } else {
+      final syntheticExpires =
+          sessionExpiresAt ?? sessionGraceEndsAt ?? nowUtc.add(const Duration(days: 7));
+      final syntheticGrace =
+          sessionGraceEndsAt ?? syntheticExpires.add(const Duration(days: 2));
+      payload = SubscriptionTokenPayload(
+        storeId: session.activeStoreId ?? '',
+        plan: planFromSession,
+        status: statusFromSession,
+        expiresAt: syntheticExpires,
+        graceEndsAt: syntheticGrace,
+      );
+      sigValid = !hasPublicKey;
+    }
+  } else {
+    payload = _decodePayloadUnsafe(rawToken);
+    final mustVerifySig = config.isReleaseMode || hasPublicKey;
+    sigValid =
+        signatureOverrides[rawToken] ?? (mustVerifySig ? false : payload != null);
+  }
 
   final decision = evaluateOfflineSubscription(
     payload: payload,
@@ -99,10 +129,10 @@ final subscriptionGuardProvider = Provider<SubscriptionGuardState>((ref) {
       : (decision.isGrace ? 'grace' : (payload?.status ?? statusFromSession));
 
   final effectivePlan = (payload?.plan ?? planFromSession).toLowerCase();
-  final expiresAt = payload?.expiresAt ??
-      _parseDate(session.currentPeriodEndsAtIso) ??
-      _parseDate(session.trialEndsAtIso);
-  final graceEndsAt = payload?.graceEndsAt ?? _parseDate(session.graceEndsAtIso);
+  final expiresAt =
+      (hasRawToken ? payload?.expiresAt : null) ?? sessionExpiresAt;
+  final graceEndsAt =
+      (hasRawToken ? payload?.graceEndsAt : null) ?? sessionGraceEndsAt;
 
   return SubscriptionGuardState(
     plan: effectivePlan,
@@ -119,30 +149,39 @@ final subscriptionGuardProvider = Provider<SubscriptionGuardState>((ref) {
 
 /// Caches Ed25519 signature verification outcomes keyed by raw token string.
 class _SignatureCacheNotifier extends Notifier<Map<String, bool>> {
+  bool _disposed = false;
+  int _buildEpoch = 0;
+
   @override
   Map<String, bool> build() {
+    _disposed = false;
+    final epoch = ++_buildEpoch;
+    ref.onDispose(() => _disposed = true);
+    ref.watch(appConfigProvider);
+
     ref.listen<AsyncValue<LocalSession?>>(activeSessionStreamProvider,
         (prev, next) {
       final token = next.asData?.value?.subscriptionToken;
       if (token != null && token.isNotEmpty && !state.containsKey(token)) {
-        unawaited(_verifyAsync(token));
+        unawaited(_verifyAsync(token, epoch));
       }
     });
     final initialToken =
         ref.read(activeSessionStreamProvider).asData?.value?.subscriptionToken;
     if (initialToken != null && initialToken.isNotEmpty) {
-      unawaited(_verifyAsync(initialToken));
+      unawaited(_verifyAsync(initialToken, epoch));
     }
     return <String, bool>{};
   }
 
-  Future<void> _verifyAsync(String token) async {
+  Future<void> _verifyAsync(String token, int epoch) async {
     final config = ref.read(appConfigProvider);
     final payload = await verifyEd25519SubscriptionToken(
       token,
       publicKeyB64: config.subscriptionPublicKeyB64,
       isReleaseMode: config.isReleaseMode,
     );
+    if (_disposed || epoch != _buildEpoch) return;
     state = {...state, token: payload != null};
   }
 }
@@ -235,6 +274,35 @@ class SubscriptionController extends Notifier<SubscriptionUiState> {
       final info = await _repo.fetchCurrentSubscription();
       state = state.copyWith(isCheckingStatus: false);
       return info;
+    } catch (e) {
+      state = state.copyWith(
+        isCheckingStatus: false,
+        errorMessage: e.toString(),
+      );
+      return null;
+    }
+  }
+
+  Future<SubscriptionPaymentRecord?> verifyInvoiceStatus({
+    required String paymentId,
+    required String invoiceNumber,
+  }) async {
+    state = state.copyWith(
+      isCheckingStatus: true,
+      clearError: true,
+      clearInfo: true,
+    );
+    try {
+      await _repo.fetchCurrentSubscription();
+      final payments = await _repo.fetchPayments();
+      state = state.copyWith(isCheckingStatus: false, payments: payments);
+      for (final p in payments) {
+        if ((paymentId.isNotEmpty && p.id == paymentId) ||
+            (invoiceNumber.isNotEmpty && p.invoiceNumber == invoiceNumber)) {
+          return p;
+        }
+      }
+      return null;
     } catch (e) {
       state = state.copyWith(
         isCheckingStatus: false,

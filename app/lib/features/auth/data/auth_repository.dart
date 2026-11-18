@@ -463,21 +463,34 @@ class AuthRepository {
     final res = await apiClient.get<dynamic>('/api/auth/offline-pin-directory');
     final map = _asMap(res.data);
     final rawUsers = map['users'];
-    final members = <StaffPinMember>[];
+    if (rawUsers is! List) {
+      return const [];
+    }
 
-    if (rawUsers is List) {
-      for (final item in rawUsers) {
-        final member = StaffPinMember.fromJson(_asMap(item));
-        if (member.userId.isNotEmpty) {
-          members.add(member);
-        }
+    final members = <StaffPinMember>[];
+    for (final item in rawUsers) {
+      final member = StaffPinMember.fromJson(_asMap(item));
+      if (member.userId.isNotEmpty) {
+        members.add(member);
       }
     }
 
     final storeId = session?.activeStoreId;
-    if (storeId != null && storeId.isNotEmpty && members.isNotEmpty) {
+    if (storeId != null && storeId.isNotEmpty) {
       final now = clock().toUtc();
+      final activeIds = members.map((m) => m.userId).toList();
       await db.transaction(() async {
+        if (activeIds.isEmpty) {
+          await (db.delete(db.staffDirectory)
+                ..where((s) => s.storeId.equals(storeId)))
+              .go();
+        } else {
+          await (db.delete(db.staffDirectory)
+                ..where(
+                  (s) => s.storeId.equals(storeId) & s.id.isNotIn(activeIds),
+                ))
+              .go();
+        }
         for (final m in members) {
           await db.into(db.staffDirectory).insertOnConflictUpdate(
                 StaffDirectoryCompanion.insert(
@@ -580,7 +593,7 @@ class AuthRepository {
       await _persistSession(bundle, resetSyncCursor: shouldResetCursor);
 
       if (shouldResetCursor) {
-        await _syncAfterAuth(fullResetOnly: true);
+        await _syncAfterAuth(fullHistory: true);
       } else {
         await _syncAfterAuth(deltaOnly: true);
       }
@@ -619,6 +632,14 @@ class AuthRepository {
 
     final existing =
         await (db.select(db.localSessions)..limit(1)).getSingleOrNull();
+    final storeChanged = existing != null &&
+        existing.activeStoreId != null &&
+        existing.activeStoreId!.isNotEmpty &&
+        existing.activeStoreId != bundle.storeId;
+    if (storeChanged) {
+      await db.clearAllStoreTables();
+    }
+    final effectiveResetCursor = resetSyncCursor || storeChanged;
     final nowUtc = clock().toUtc();
     final nowIso = nowUtc.toIso8601String();
 
@@ -643,9 +664,10 @@ class AuthRepository {
         lastServerTimeIso: Value(nowIso),
         lastOnlineAtIso: Value(nowIso),
         lastObservedWallIso: Value(nowIso),
-        lastSyncSeq:
-            resetSyncCursor ? const Value(0) : Value(existing?.lastSyncSeq ?? 0),
-        hppHydrated: resetSyncCursor
+        lastSyncSeq: effectiveResetCursor
+            ? const Value(0)
+            : Value(existing?.lastSyncSeq ?? 0),
+        hppHydrated: effectiveResetCursor
             ? const Value(false)
             : Value(existing?.hppHydrated ?? false),
         updatedAt: Value(nowUtc),
@@ -662,15 +684,12 @@ class AuthRepository {
 
   Future<void> _syncAfterAuth({
     bool fullHistory = false,
-    bool fullResetOnly = false,
     bool deltaOnly = false,
   }) async {
     final engine = syncEngine;
     if (engine == null) return;
     try {
-      if (fullResetOnly) {
-        await engine.pullSync(fullReset: true);
-      } else if (fullHistory) {
+      if (fullHistory) {
         await engine.hydrateInitialHistory();
       } else if (deltaOnly) {
         await engine.syncNow();

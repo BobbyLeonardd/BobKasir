@@ -49,7 +49,9 @@ class SwitchCashierModal extends ConsumerStatefulWidget {
       return false;
     }
 
-    final isOnline = ref.read(connectivityStatusProvider);
+    final isOnline =
+        await ref.read(authControllerProvider.notifier).checkOnlineForSwitch();
+    if (!context.mounted) return false;
     if (!isOnline) {
       await showDialog<void>(
         context: context,
@@ -103,8 +105,8 @@ class _SwitchCashierModalState extends ConsumerState<SwitchCashierModal> {
   }
 
   Future<void> _ensureStaffLoaded() async {
-    final current = ref.read(staffDirectoryStreamProvider).asData?.value ?? [];
-    if (current.isNotEmpty || !mounted) return;
+    if (!mounted) return;
+    if (!ref.read(connectivityStatusProvider)) return;
     await _refreshStaff();
   }
 
