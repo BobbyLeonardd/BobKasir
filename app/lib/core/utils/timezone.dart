@@ -14,6 +14,19 @@ const Map<String, int> kTimezoneOffsetsMinutes = {
   'Asia/Jayapura': 540,
 };
 
+/// Returns short Indonesian zone label (`WIB`, `WITA`, or `WIT`) for a timezone.
+String timezoneShortLabel([String? timezone = 'Asia/Jakarta']) {
+  switch (timezone) {
+    case 'Asia/Makassar':
+      return 'WITA';
+    case 'Asia/Jayapura':
+      return 'WIT';
+    case 'Asia/Jakarta':
+    default:
+      return 'WIB';
+  }
+}
+
 /// Returns offset in minutes for given timezone, defaulting to 420 (WIB).
 int getOffsetMinutes([String? timezone = 'Asia/Jakarta']) {
   if (timezone == null) return 420;

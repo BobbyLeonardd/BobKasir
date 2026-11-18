@@ -5,9 +5,20 @@ import 'package:go_router/go_router.dart';
 import 'app.dart';
 import 'core/sync/sync_engine.dart';
 import 'core/theme/bobkasir_theme.dart';
-import 'core/theme/receipt_motif.dart';
+import 'features/auth/presentation/accept_invite_screen.dart';
+import 'features/auth/presentation/forgot_password_screen.dart';
+import 'features/auth/presentation/login_screen.dart';
+import 'features/auth/presentation/onboarding_dialog.dart';
+import 'features/auth/presentation/register_screen.dart';
+import 'features/auth/presentation/splash_screen.dart';
+import 'features/auth/presentation/switch_cashier_modal.dart';
 import 'features/shared/widgets/app_shell.dart';
 import 'features/shared/widgets/pin_pad_modal.dart';
+import 'features/subscription/data/subscription_repository.dart';
+import 'features/subscription/presentation/qris_checkout_screen.dart';
+import 'features/subscription/presentation/subscription_banners.dart';
+import 'features/subscription/presentation/subscription_screen.dart';
+import 'features/subscription/state/subscription_controller.dart';
 
 class AppRoutes {
   const AppRoutes._();
@@ -18,6 +29,7 @@ class AppRoutes {
   static const String acceptInvite = '/accept-invite';
   static const String forgotPassword = '/forgot-password';
   static const String subscription = '/subscription';
+  static const String subscriptionQris = '/subscription/qris';
   static const String pos = '/pos';
   static const String orders = '/orders';
   static const String dashboard = '/dashboard';
@@ -132,6 +144,7 @@ final routerGuardProvider = Provider<RouterGuardState>((ref) {
   final sessionAsync = ref.watch(activeSessionStreamProvider);
   final session = sessionAsync.asData?.value;
   final settings = ref.watch(storeSettingsStreamProvider).asData?.value;
+  final subGuard = ref.watch(subscriptionGuardProvider);
 
   final userId = session?.activeUserId;
   final storeId = session?.activeStoreId;
@@ -139,7 +152,8 @@ final routerGuardProvider = Provider<RouterGuardState>((ref) {
       userId.isNotEmpty &&
       storeId != null &&
       storeId.isNotEmpty;
-  final isLocked = session?.subscriptionStatus == 'locked';
+  final isLocked = isAuthenticated &&
+      (session?.subscriptionStatus == 'locked' || subGuard.isLocked);
 
   return RouterGuardState(
     // Hold /splash only while the initial session query is loading.
@@ -182,39 +196,37 @@ final routerProvider = Provider<GoRouter>((ref) {
     routes: [
       GoRoute(
         path: AppRoutes.splash,
-        builder: (context, state) => const _SplashPlaceholderScreen(),
+        builder: (context, state) => const SplashScreen(),
       ),
       GoRoute(
         path: AppRoutes.login,
-        builder: (context, state) => const _LoginPlaceholderScreen(),
+        builder: (context, state) => const LoginScreen(),
       ),
       GoRoute(
         path: AppRoutes.register,
-        builder: (context, state) => const _AuthRoutePlaceholderScreen(
-          pageKey: Key('page_register'),
-          title: 'Daftar Akun Owner',
-          description: 'Pendaftaran toko baru dan verifikasi OTP email.',
-        ),
+        builder: (context, state) => const RegisterScreen(),
       ),
       GoRoute(
         path: AppRoutes.acceptInvite,
-        builder: (context, state) => const _AuthRoutePlaceholderScreen(
-          pageKey: Key('page_accept_invite'),
-          title: 'Aktivasi Undangan Staf',
-          description: 'Masukkan OTP undangan serta buat kata sandi dan PIN.',
-        ),
+        builder: (context, state) => const AcceptInviteScreen(),
       ),
       GoRoute(
         path: AppRoutes.forgotPassword,
-        builder: (context, state) => const _AuthRoutePlaceholderScreen(
-          pageKey: Key('page_forgot_password'),
-          title: 'Reset Kata Sandi',
-          description: 'Pulihkan akses akun menggunakan kode OTP email.',
-        ),
+        builder: (context, state) => const ForgotPasswordScreen(),
       ),
       GoRoute(
         path: AppRoutes.subscription,
-        builder: (context, state) => const _SubscriptionPlaceholderScreen(),
+        builder: (context, state) => const SubscriptionScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.subscriptionQris,
+        builder: (context, state) {
+          final extra = state.extra;
+          if (extra is SubscriptionPaymentRecord) {
+            return QrisCheckoutScreen(payment: extra);
+          }
+          return const SubscriptionScreen();
+        },
       ),
       ShellRoute(
         navigatorKey: shellNavigatorKey,
@@ -287,7 +299,7 @@ final routerProvider = Provider<GoRouter>((ref) {
   return router;
 });
 
-class _AppShellContainer extends ConsumerWidget {
+class _AppShellContainer extends ConsumerStatefulWidget {
   final String matchedLocation;
   final Widget child;
 
@@ -295,6 +307,13 @@ class _AppShellContainer extends ConsumerWidget {
     required this.matchedLocation,
     required this.child,
   });
+
+  @override
+  ConsumerState<_AppShellContainer> createState() => _AppShellContainerState();
+}
+
+class _AppShellContainerState extends ConsumerState<_AppShellContainer> {
+  String? _checkedOnboardingStoreId;
 
   AppDestinationId _destinationForLocation(String location) {
     if (_matchesRoutePrefix(location, AppRoutes.orders)) {
@@ -315,8 +334,35 @@ class _AppShellContainer extends ConsumerWidget {
     return AppDestinationId.pos;
   }
 
+  void _maybeCheckTrialOnboarding({
+    required String? storeId,
+    required String storeName,
+    required String? subscriptionPlan,
+    required String? role,
+    required bool isLocked,
+  }) {
+    if (storeId == null ||
+        storeId.isEmpty ||
+        isLocked ||
+        subscriptionPlan != 'trial' ||
+        (role ?? '').toLowerCase() != 'owner') {
+      return;
+    }
+    if (_checkedOnboardingStoreId == storeId) return;
+    _checkedOnboardingStoreId = storeId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      OnboardingDialog.showIfUnseen(
+        context,
+        ref,
+        storeId: storeId,
+        storeName: storeName,
+      );
+    });
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final guard = ref.watch(routerGuardProvider);
     final session = ref.watch(activeSessionStreamProvider).asData?.value;
     final activeShift = ref.watch(activeShiftStreamProvider).asData?.value;
@@ -327,13 +373,21 @@ class _AppShellContainer extends ConsumerWidget {
     final storeName = session?.activeStoreName ?? 'Toko BobKasir';
     final cashierName = session?.activeUserName ?? 'Kasir';
 
+    _maybeCheckTrialOnboarding(
+      storeId: session?.activeStoreId,
+      storeName: storeName,
+      subscriptionPlan: session?.subscriptionPlan,
+      role: session?.activeUserRole,
+      isLocked: guard.isSubscriptionLocked,
+    );
+
     return AppShell(
       storeName: storeName,
       cashierName: cashierName,
       role: guard.role,
       hasOpenShift: activeShift != null,
       enableReservations: guard.enableReservations,
-      currentDestination: _destinationForLocation(matchedLocation),
+      currentDestination: _destinationForLocation(widget.matchedLocation),
       onDestinationSelected: (dest) {
         final target = kAllAppDestinations.firstWhere((d) => d.id == dest);
         context.go(target.route);
@@ -342,38 +396,7 @@ class _AppShellContainer extends ConsumerWidget {
       isPrinterConnected: isPrinterConnected,
       themeMode: themeMode,
       onToggleTheme: () => ref.read(themeModeProvider.notifier).toggle(),
-      onSwitchCashierTap: () async {
-        if (activeShift != null) {
-          await showDialog<void>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('Shift Masih Aktif'),
-              content: const Text(
-                'Tutup Shift terlebih dahulu sebelum mengganti akun kasir.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('Tutup'),
-                ),
-                ElevatedButton(
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    context.go(AppRoutes.shifts);
-                  },
-                  child: const Text('Buka Menu Shift'),
-                ),
-              ],
-            ),
-          );
-          return;
-        }
-        await PinPadModal.show(
-          context,
-          title: 'Ganti Kasir (PIN)',
-          subtitle: 'Masukkan PIN kasir atau manager yang akan bertugas.',
-        );
-      },
+      onSwitchCashierTap: () => SwitchCashierModal.show(context, ref),
       onPrinterTap: () => context.go(AppRoutes.settings),
       onShiftTap: () => context.go(AppRoutes.shifts),
       onSyncTap: () => ref.read(syncEngineProvider).syncNow(),
@@ -385,252 +408,12 @@ class _AppShellContainer extends ConsumerWidget {
               'Masukkan PIN Manager atau Owner untuk mengesahkan antrean sinkron.',
         );
       },
-      child: child,
-    );
-  }
-}
-
-class _SplashPlaceholderScreen extends StatelessWidget {
-  const _SplashPlaceholderScreen();
-
-  @override
-  Widget build(BuildContext context) {
-    final colors =
-        Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
-    return Scaffold(
-      key: const Key('page_splash'),
-      backgroundColor: colors.bg,
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'BobKasir',
-              style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    color: colors.text,
-                    fontWeight: FontWeight.w800,
-                  ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'by BobbyCompany',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: colors.muted,
-                  ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _LoginPlaceholderScreen extends StatelessWidget {
-  const _LoginPlaceholderScreen();
-
-  @override
-  Widget build(BuildContext context) {
-    final colors =
-        Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
-
-    return Scaffold(
-      key: const Key('page_login'),
-      backgroundColor: colors.bg,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 380),
-              child: SerratedReceiptCard(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'BobKasir v0.4',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            color: colors.text,
-                            fontWeight: FontWeight.w800,
-                          ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'by BobbyCompany',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: colors.muted,
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    const SizedBox(height: 20),
-                    ElevatedButton(
-                      onPressed: () => context.go(AppRoutes.register),
-                      style: ElevatedButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: const Text('Daftar Toko Baru'),
-                    ),
-                    const SizedBox(height: 8),
-                    OutlinedButton(
-                      onPressed: () => context.go(AppRoutes.acceptInvite),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: const Text('Saya Diundang Sebagai Staf'),
-                    ),
-                    const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: () => context.go(AppRoutes.forgotPassword),
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: const Text('Lupa Kata Sandi'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _AuthRoutePlaceholderScreen extends StatelessWidget {
-  final Key pageKey;
-  final String title;
-  final String description;
-
-  const _AuthRoutePlaceholderScreen({
-    required this.pageKey,
-    required this.title,
-    required this.description,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colors =
-        Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
-
-    return Scaffold(
-      key: pageKey,
-      backgroundColor: colors.bg,
-      body: SafeArea(
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 400),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        title,
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                              color: colors.text,
-                              fontWeight: FontWeight.w800,
-                            ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        description,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: colors.muted,
-                            ),
-                      ),
-                      const SizedBox(height: 16),
-                      OutlinedButton(
-                        onPressed: () => context.go(AppRoutes.login),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                        ),
-                        child: const Text('Kembali ke Halaman Masuk'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _SubscriptionPlaceholderScreen extends ConsumerWidget {
-  const _SubscriptionPlaceholderScreen();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final colors =
-        Theme.of(context).extension<BobKasirColors>() ?? BobKasirColors.light;
-    final guard = ref.watch(routerGuardProvider);
-
-    return Scaffold(
-      key: const Key('page_subscription'),
-      backgroundColor: colors.bg,
-      body: SafeArea(
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        'Langganan BobKasir',
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                              color: colors.text,
-                              fontWeight: FontWeight.w800,
-                            ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        guard.isSubscriptionLocked
-                            ? 'Masa aktif langganan toko berakhir. Perpanjang paket untuk melanjutkan transaksi.'
-                            : 'Kelola status paket mingguan atau bulanan toko.',
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: colors.muted,
-                            ),
-                      ),
-                      const SizedBox(height: 16),
-                      OutlinedButton(
-                        onPressed: () => context.go(AppRoutes.settings),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                        ),
-                        child: const Text('Buka Pengaturan & Ekspor'),
-                      ),
-                      if (!guard.isSubscriptionLocked) ...[
-                        const SizedBox(height: 8),
-                        ElevatedButton(
-                          onPressed: () => context.go(AppRoutes.pos),
-                          style: ElevatedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                          ),
-                          child: const Text('Kembali ke Kasir'),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+      child: Column(
+        children: [
+          const SubscriptionGraceBanner(),
+          if (session != null) const SubscriptionTrialBanner(),
+          Expanded(child: widget.child),
+        ],
       ),
     );
   }
