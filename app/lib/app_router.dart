@@ -1,8 +1,10 @@
+import 'package:drift/drift.dart' show OrderingTerm;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'app.dart';
+import 'core/network/api_error.dart';
 import 'core/sync/sync_engine.dart';
 import 'core/theme/bobkasir_theme.dart';
 import 'features/auth/presentation/accept_invite_screen.dart';
@@ -12,6 +14,7 @@ import 'features/auth/presentation/onboarding_dialog.dart';
 import 'features/auth/presentation/register_screen.dart';
 import 'features/auth/presentation/splash_screen.dart';
 import 'features/auth/presentation/switch_cashier_modal.dart';
+import 'features/pos/presentation/pos_screen.dart';
 import 'features/shared/widgets/app_shell.dart';
 import 'features/shared/widgets/pin_pad_modal.dart';
 import 'features/subscription/data/subscription_repository.dart';
@@ -237,10 +240,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         routes: [
           GoRoute(
             path: AppRoutes.pos,
-            builder: (context, state) => const _WorkspacePlaceholderScreen(
-              pageKey: Key('page_pos'),
-              title: 'Kasir',
-              description: 'Area transaksi kasir, keranjang struk, dan pembayaran.',
+            builder: (context, state) => Consumer(
+              builder: (_, routeRef, _) =>
+                  routeRef.watch(routerGuardProvider).isSubscriptionLocked
+                      ? const SubscriptionLockedView()
+                      : const PosScreen(),
             ),
           ),
           GoRoute(
@@ -401,11 +405,40 @@ class _AppShellContainerState extends ConsumerState<_AppShellContainer> {
       onShiftTap: () => context.go(AppRoutes.shifts),
       onSyncTap: () => ref.read(syncEngineProvider).syncNow(),
       onSyncApprovalTap: () async {
+        final db = ref.read(appDatabaseProvider);
+        final rows = await (db.select(db.syncOutbox)
+              ..where((s) => s.status.equals('needs_approval'))
+              ..orderBy([(s) => OrderingTerm.asc(s.id)])
+              ..limit(1))
+            .get();
+        if (!context.mounted) return;
+        if (rows.isEmpty) {
+          await ref.read(syncEngineProvider).refreshCounts();
+          return;
+        }
+        final targetRow = rows.first;
+        final subtitle = targetRow.approvalAction == 'open_bill_void'
+            ? 'Masukkan PIN Manager atau Owner untuk mengesahkan void item Open Bill.'
+            : 'Masukkan PIN Manager atau Owner untuk mengesahkan antrean sinkron.';
         await PinPadModal.show(
           context,
           title: 'Otorisasi Sinkron',
-          subtitle:
-              'Masukkan PIN Manager atau Owner untuk mengesahkan antrean sinkron.',
+          subtitle: subtitle,
+          onVerify: (pin) async {
+            try {
+              await ref
+                  .read(syncEngineProvider)
+                  .resolveNeedsApproval(targetRow.id, pin);
+              return null;
+            } on AppApiException catch (e) {
+              if (e.isNetworkError) {
+                return 'Perlu koneksi internet untuk otorisasi sinkronisasi.';
+              }
+              return e.message;
+            } on Exception catch (e) {
+              return e.toString();
+            }
+          },
         );
       },
       child: Column(

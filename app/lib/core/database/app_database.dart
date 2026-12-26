@@ -125,7 +125,9 @@ class AppDatabase extends _$AppDatabase {
     ])).watch();
   }
 
-  Stream<List<VariantGroupWithDetails>> watchVariantGroups({String? productId}) {
+  JoinedSelectStatement<HasResultSet, dynamic> _buildVariantGroupsQuery({
+    String? productId,
+  }) {
     final joins = <Join>[
       leftOuterJoin(
         variantOptions,
@@ -143,36 +145,47 @@ class AppDatabase extends _$AppDatabase {
       );
     }
 
-    final query = select(variantGroups).join(joins)
+    return select(variantGroups).join(joins)
       ..orderBy([
         OrderingTerm.asc(variantGroups.sortOrder),
         OrderingTerm.asc(variantGroups.name),
         OrderingTerm.asc(variantOptions.sortOrder),
         OrderingTerm.asc(variantOptions.name),
       ]);
+  }
 
-    return query.watch().map((rows) {
-      final groupsMap = <String, VariantGroup>{};
-      final optionsMap = <String, List<VariantOption>>{};
+  List<VariantGroupWithDetails> _mapVariantGroupRows(List<TypedResult> rows) {
+    final groupsMap = <String, VariantGroup>{};
+    final optionsMap = <String, List<VariantOption>>{};
 
-      for (final row in rows) {
-        final group = row.readTable(variantGroups);
-        groupsMap.putIfAbsent(group.id, () => group);
-        optionsMap.putIfAbsent(group.id, () => []);
+    for (final row in rows) {
+      final group = row.readTable(variantGroups);
+      groupsMap.putIfAbsent(group.id, () => group);
+      optionsMap.putIfAbsent(group.id, () => []);
 
-        final option = row.readTableOrNull(variantOptions);
-        if (option != null) {
-          optionsMap[group.id]!.add(option);
-        }
+      final option = row.readTableOrNull(variantOptions);
+      if (option != null) {
+        optionsMap[group.id]!.add(option);
       }
+    }
 
-      return groupsMap.values.map((g) {
-        return VariantGroupWithDetails(
-          group: g,
-          options: optionsMap[g.id] ?? const [],
-        );
-      }).toList();
-    });
+    return groupsMap.values.map((g) {
+      return VariantGroupWithDetails(
+        group: g,
+        options: optionsMap[g.id] ?? const [],
+      );
+    }).toList();
+  }
+
+  Stream<List<VariantGroupWithDetails>> watchVariantGroups({String? productId}) {
+    return _buildVariantGroupsQuery(productId: productId)
+        .watch()
+        .map(_mapVariantGroupRows);
+  }
+
+  Future<List<VariantGroupWithDetails>> getVariantGroups({String? productId}) async {
+    final rows = await _buildVariantGroupsQuery(productId: productId).get();
+    return _mapVariantGroupRows(rows);
   }
 
   Stream<List<Product>> watchProducts({String? categoryId, String? query}) {
